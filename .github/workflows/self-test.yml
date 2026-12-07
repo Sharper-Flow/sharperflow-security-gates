@@ -374,7 +374,7 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10  # v6
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
 
       - name: Set up Python
         uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6
@@ -394,27 +394,40 @@ jobs:
           import os, stat, sys
           from pathlib import Path
 
-          leaf = Path(sys.argv[1]).absolute()
+          # pipx's rule: an entry is unsafe when root or this user does not own
+          # it, or when it is not a symlink and is group- or world-writable,
+          # unless it is a sticky directory above an existing entry. Checking
+          # the resolved chain too covers symlink targets.
+          home = Path(sys.argv[1]).absolute()
           trusted = {0, os.geteuid()}
           unsafe = []
-          for path in [leaf, *leaf.parents]:
-              try:
-                  status = path.lstat()
-              except FileNotFoundError:
-                  # pipx creates the home itself on first use
-                  continue
-              writable_by_others = status.st_mode & (stat.S_IWGRP | stat.S_IWOTH)
-              sticky = status.st_mode & stat.S_ISVTX
-              print(f"{stat.filemode(status.st_mode)} {status.st_uid}:{status.st_gid} {path}")
-              if status.st_uid not in trusted or (writable_by_others and not sticky):
-                  unsafe.append(str(path))
+          for chain in dict.fromkeys([home, Path(os.path.realpath(home))]):
+              has_child = False
+              for path in [chain, *chain.parents]:
+                  try:
+                      status = path.lstat()
+                  except FileNotFoundError:
+                      # pipx creates the home itself on first use
+                      has_child = False
+                      continue
+                  print(f"{stat.filemode(status.st_mode)} {status.st_uid}:{status.st_gid} {path}")
+                  writable_by_others = status.st_mode & (stat.S_IWGRP | stat.S_IWOTH)
+                  sticky = has_child and stat.S_ISDIR(status.st_mode) and status.st_mode & stat.S_ISVTX
+                  if status.st_uid not in trusted or (
+                      not stat.S_ISLNK(status.st_mode) and writable_by_others and not sticky
+                  ):
+                      unsafe.append(str(path))
+                  has_child = True
           if unsafe:
               sys.exit(f"pipx home chain that another account can change: {unsafe}")
           PY
 
       # configs/semgrep/python/fastapi-taint.py is the packaged taint rules' test
-      # file: inert code that is never executed and carries known findings.
-      - name: Assert Semgrep passes the clean fixture and fails the inert finding
+      # file: inert code that is never executed and carries known findings. Each
+      # scanner runs once, as in the gate: pipx reuses a cached run environment
+      # only when it trusts the base interpreter, and the image keeps Python under
+      # a world-writable /opt.
+      - name: Assert Semgrep fails the inert finding at the gate's flags
         run: |
           set -euo pipefail
           # Mirrors the Semgrep step of python-security-gate.yml at its default
@@ -425,14 +438,14 @@ jobs:
               --exclude tests --exclude scripts --exclude migrations \
               --exclude .sharperflow-security-gates "$@"
           }
-          semgrep scripts/check-python-uv-guidance.py scripts/test-gitleaks-scan.py > /dev/null
           status=0
           semgrep configs/semgrep/python > "${RUNNER_TEMP}/semgrep-findings.json" || status=$?
           test "${status}" -eq 1
-          jq -e '.results | length > 0' "${RUNNER_TEMP}/semgrep-findings.json"
+          jq -e '[.results[].check_id] | any(endswith("sharperflow-fastapi-tainted-process"))' \
+            "${RUNNER_TEMP}/semgrep-findings.json"
           jq -r '.results[].check_id' "${RUNNER_TEMP}/semgrep-findings.json"
 
-      - name: Assert Bandit passes the clean fixture and fails the inert finding
+      - name: Assert Bandit fails the inert finding at the gate's flags
         run: |
           set -euo pipefail
           # Mirrors the Bandit step of python-security-gate.yml at its default
@@ -440,9 +453,8 @@ jobs:
           bandit() {
             python -m pipx run --spec 'bandit[toml]' bandit -r "$@" -lll -iii --format json
           }
-          bandit scripts/check-python-uv-guidance.py scripts/test-gitleaks-scan.py > /dev/null
           status=0
           bandit configs/semgrep/python > "${RUNNER_TEMP}/bandit-findings.json" || status=$?
           test "${status}" -eq 1
-          jq -e '.results | length > 0' "${RUNNER_TEMP}/bandit-findings.json"
+          jq -e '[.results[].test_id] | any(. == "B602")' "${RUNNER_TEMP}/bandit-findings.json"
           jq -r '.results[].test_id' "${RUNNER_TEMP}/bandit-findings.json"
