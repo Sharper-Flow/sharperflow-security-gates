@@ -125,6 +125,11 @@ jobs:
         with:
           python-version: ${{ inputs.python-version }}
 
+      # The image's PIPX_HOME=/opt/pipx sits under a world-writable /opt, and pipx
+      # 1.19.3+ refuses to create environments where another account can write.
+      - name: Point pipx at a private home
+        run: echo "PIPX_HOME=${RUNNER_TEMP}/pipx" >> "${GITHUB_ENV}"
+
       - name: Install pipx runner
         run: python -m pip install --user pipx
 
