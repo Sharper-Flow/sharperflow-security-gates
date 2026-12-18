@@ -607,14 +607,16 @@ The reusable Python and JavaScript security gates run OSV Scanner against the
 caller lockfile when `lockfile-path` exists. Missing lockfiles remain a warning and
 skip the OSV dependency scan; lockfiles with known high/critical vulnerabilities
 remain blocking unless the finding is fixed or intentionally ignored by caller
-policy.
+policy. The Python gate verifies the official Linux binary against a pinned
+SHA-256 checksum before running it. If the download still fails after retries or
+the checksum does not match, the job fails before scanning.
 
-On failure, use the `OSV Scanner` step log for the advisory ID/URL, package,
+For findings, use the `OSV Scanner` step log for the advisory ID/URL, package,
 installed version, and fixed version when available. Local reproduction commands:
 
 ```bash
 # Python / uv callers, e.g. PokeEdge
-osv-scanner --lockfile=uv.lock --format=table
+osv-scanner scan source --lockfile=uv.lock --format=table
 
 # JavaScript / Bun callers, e.g. PokeEdge-Web
 osv-scanner --lockfile=bun.lock --format=table
