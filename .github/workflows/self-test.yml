@@ -357,6 +357,151 @@ jobs:
           set -euo pipefail
           python3 scripts/test-gitleaks-scan.py -v
 
+  python-osv-real-tool:
+    name: Python OSV real-tool regression
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
+
+      - name: Exercise the Python gate OSV steps
+        id: osv-real-tool
+        run: |
+          set -euo pipefail
+          workflow="${GITHUB_WORKSPACE}/.github/workflows/python-security-gate.yml"
+          extract() {
+            yq -r ".jobs.dependencies.steps[] | select(.id == \"$1\") | .run" "${workflow}"
+          }
+          run_step() (
+            local id="$1" script="$2" step_env name value
+            step_env="$(yq -r ".jobs.dependencies.steps[] | select(.id == \"${id}\") | .env | to_entries | .[] | .key + \"=\" + .value" "${workflow}")"
+            while IFS='=' read -r name value; do
+              [[ -z "${name}" || "${value}" == *'$''{{'* ]] && continue
+              export "${name}=${value}"
+            done <<< "${step_env}"
+            bash -e -o pipefail -c "${script}"
+          )
+          install_script="$(extract osv-install)"
+          scan_script="$(extract osv-scan)"
+          lockfile_script="$(extract lockfile)"
+          for id in osv-install osv-scan lockfile; do
+            script="$(extract "${id}")"
+            if [[ -z "${script}" || "${script}" == null ]]; then
+              echo "::error::Python OSV gate has no executable ${id} step; hosted runners cannot exercise the required OSV path."
+              exit 1
+            fi
+          done
+
+          # The hosted runner must reach both executable steps only for an
+          # existing caller lockfile, and pass that path through the environment.
+          for id in osv-install osv-scan; do
+            condition="$(yq -r ".jobs.dependencies.steps[] | select(.id == \"${id}\") | .if" "${workflow}")"
+            test "${condition}" = "steps.lockfile.outputs.exists == 'true'"
+          done
+          lockfile_env="$(yq -r '.jobs.dependencies.steps[] | select(.id == "osv-scan") | .env.LOCKFILE_PATH' "${workflow}")"
+          test "${lockfile_env}" = '$''{{ inputs.lockfile-path }}'
+
+          root="$(mktemp -d "${RUNNER_TEMP}/osv-regression.XXXXXX")"
+          trap 'rm -rf "${root}"' EXIT
+          mkdir -p "${root}/workspace with spaces" "${root}/runner" "${root}/fake-bin"
+          export RUNNER_TEMP="${root}/runner"
+          export GITHUB_WORKSPACE="${root}/workspace with spaces"
+          export GITHUB_ENV="${root}/github-env"
+          export GITHUB_OUTPUT="${root}/github-output"
+          : > "${GITHUB_ENV}"
+          : > "${GITHUB_OUTPUT}"
+          cd "${GITHUB_WORKSPACE}"
+
+          # No network or host DNS changes: only the acquisition subprocess sees
+          # a curl that returns a deterministic name-resolution failure.
+          printf '%s\n' '#!/usr/bin/env bash' \
+            'echo "curl: (6) injected DNS failure" >&2' 'exit 6' > "${root}/fake-bin/curl"
+          chmod +x "${root}/fake-bin/curl"
+          status=0
+          PATH="${root}/fake-bin:${PATH}" run_step osv-install "${install_script}" \
+            > "${root}/acquisition-failure.log" 2>&1 || status=$?
+          cat "${root}/acquisition-failure.log"
+          if [[ "${status}" -eq 0 ]] || ! grep -Fq 'OSV scanner infrastructure error' "${root}/acquisition-failure.log"; then
+            echo "::error::Persistent OSV acquisition failure must fail with an infrastructure diagnostic."
+            exit 1
+          fi
+          if grep -q '^OSV_SCANNER=' "${GITHUB_ENV}"; then
+            echo "::error::A failed download must not publish OSV_SCANNER."
+            exit 1
+          fi
+
+          # A successful download with incorrect bytes must fail verification.
+          mkdir -p "${root}/checksum-bin"
+          cat > "${root}/checksum-bin/curl" <<'EOF'
+          #!/usr/bin/env bash
+          while [[ $# -gt 0 ]]; do
+            if [[ "$1" == --output ]]; then
+              printf '%s\n' 'incorrect scanner bytes' > "$2"
+              exit 0
+            fi
+            shift
+          done
+          exit 1
+          EOF
+          chmod +x "${root}/checksum-bin/curl"
+          : > "${GITHUB_ENV}"
+          status=0
+          PATH="${root}/checksum-bin:${PATH}" run_step osv-install "${install_script}" \
+            > "${root}/checksum-failure.log" 2>&1 || status=$?
+          cat "${root}/checksum-failure.log"
+          if [[ "${status}" -eq 0 ]] \
+            || ! grep -Fq 'OSV scanner infrastructure error' "${root}/checksum-failure.log" \
+            || ! grep -Fq 'SHA-256' "${root}/checksum-failure.log" \
+            || grep -q '^OSV_SCANNER=' "${GITHUB_ENV}"; then
+            echo "::error::A checksum mismatch must fail with an infrastructure diagnostic and not publish OSV_SCANNER."
+            exit 1
+          fi
+
+          # Use the real release and the gate's own installation code.
+          : > "${GITHUB_ENV}"
+          run_step osv-install "${install_script}"
+          while IFS='=' read -r name value; do
+            [[ -z "${name}" ]] || export "${name}=${value}"
+          done < "${GITHUB_ENV}"
+
+          export LOCKFILE_PATH='lock files/uv.lock'
+          mkdir -p 'lock files'
+          : > "${GITHUB_OUTPUT}"
+          run_step lockfile "${lockfile_script}"
+          grep -qx 'exists=false' "${GITHUB_OUTPUT}"
+          status=0
+          run_step osv-scan "${scan_script}" > "${root}/missing.log" 2>&1 || status=$?
+          cat "${root}/missing.log"
+          if [[ "${status}" -eq 0 ]]; then
+            echo "::error::A missing lockfile passed the OSV scanner."
+            exit 1
+          fi
+
+          printf '%s\n' 'version = 1' 'revision = 3' 'requires-python = ">=3.9"' \
+            > "${LOCKFILE_PATH}"
+          : > "${GITHUB_OUTPUT}"
+          run_step lockfile "${lockfile_script}"
+          grep -qx 'exists=true' "${GITHUB_OUTPUT}"
+          # A lockfile with no packages is clean; every other scanner error still fails.
+          run_step osv-scan "${scan_script}"
+
+          printf '%s\n' 'version = 1' 'revision = 3' 'requires-python = ">=3.9"' \
+            '[[package]]' 'name = "packaging"' 'version = "25.0"' \
+            'source = { registry = "https://pypi.org/simple" }' > "${LOCKFILE_PATH}"
+          run_step osv-scan "${scan_script}"
+
+          printf '%s\n' 'version = 1' 'revision = 3' 'requires-python = ">=3.9"' \
+            '[[package]]' 'name = "requests"' 'version = "2.19.1"' \
+            'source = { registry = "https://pypi.org/simple" }' > "${LOCKFILE_PATH}"
+          status=0
+          run_step osv-scan "${scan_script}" > "${root}/finding.log" 2>&1 || status=$?
+          cat "${root}/finding.log"
+          if [[ "${status}" -eq 0 ]] || ! grep -Fiq 'requests' "${root}/finding.log" \
+            || ! grep -Eq 'GHSA-[[:alnum:]]{4}-[[:alnum:]]{4}-[[:alnum:]]{4}|CVE-[0-9]{4}-[0-9]+' "${root}/finding.log"; then
+            echo "::error::The vulnerable requests fixture must produce a failing OSV finding."
+            exit 1
+          fi
+
   python-gate-clean-fixture:
     name: Python gate regression on a clean fixture
     permissions:

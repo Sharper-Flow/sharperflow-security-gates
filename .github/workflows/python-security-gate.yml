@@ -207,21 +207,50 @@ jobs:
           {
             echo "## OSV dependency scan"
             echo ""
-            echo "If this job fails, see the OSV Scanner step log below for advisory IDs/URLs, affected packages, installed versions, and fixed versions when available."
+            echo "An OSV scanner infrastructure error in the Install OSV Scanner step means the scanner could not be downloaded or verified."
+            echo "Findings are in the OSV Scanner step log, including advisory IDs/URLs, affected packages, installed versions, and fixed versions when available."
             echo ""
             echo "Local reproduction:"
             echo '```bash'
-            echo "osv-scanner --lockfile=${LOCKFILE_PATH} --format=table"
+            echo "osv-scanner scan source --lockfile=${LOCKFILE_PATH} --format=table"
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
 
-      - name: OSV Scanner
+      - name: Install OSV Scanner
+        id: osv-install
         if: steps.lockfile.outputs.exists == 'true'
-        uses: google/osv-scanner-action/osv-scanner-action@9a498708959aeaef5ef730655706c5a1df1edbc2 # v2.3.8
-        with:
-          scan-args: |
-            --lockfile=${{ inputs.lockfile-path }}
-            --format=table
+        env:
+          OSV_VERSION: v2.3.8
+          OSV_DOWNLOAD_URL: https://github.com/google/osv-scanner/releases/download/v2.3.8/osv-scanner_linux_amd64
+          OSV_SHA256: bc98e15319ed0d515e3f9235287ba53cdc5535d576d24fd573978ecfe9ab92dc
+        run: |
+          set -euo pipefail
+          install_dir="$(mktemp -d "${RUNNER_TEMP}/osv-scanner.XXXXXX")"
+          scanner="${install_dir}/osv-scanner"
+          status=0
+          curl --fail --silent --show-error --location \
+            --retry 5 --retry-all-errors --retry-delay 5 --retry-max-time 180 \
+            --connect-timeout 10 --max-time 60 \
+            --output "${scanner}" "${OSV_DOWNLOAD_URL}" || status=$?
+          if [[ "${status}" -ne 0 ]]; then
+            echo "::error::OSV scanner infrastructure error: download of ${OSV_VERSION} failed (curl exit ${status})."
+            exit 1
+          fi
+          if ! printf '%s  %s\n' "${OSV_SHA256}" "${scanner}" | sha256sum --check --strict; then
+            echo "::error::OSV scanner infrastructure error: SHA-256 of ${OSV_VERSION} is not ${OSV_SHA256}."
+            exit 1
+          fi
+          chmod +x "${scanner}"
+          echo "OSV_SCANNER=${scanner}" >> "${GITHUB_ENV}"
+
+      - name: OSV Scanner
+        id: osv-scan
+        if: steps.lockfile.outputs.exists == 'true'
+        env:
+          LOCKFILE_PATH: ${{ inputs.lockfile-path }}
+        run: |
+          # A lockfile with no packages is clean; every other scanner error still fails.
+          "${OSV_SCANNER}" scan source --lockfile="${LOCKFILE_PATH}" --format=table --allow-no-lockfiles
 
   secrets:
     name: Gitleaks secret scan
