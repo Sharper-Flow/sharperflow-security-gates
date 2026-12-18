@@ -425,6 +425,37 @@ jobs:
             echo "::error::Persistent OSV acquisition failure must fail with an infrastructure diagnostic."
             exit 1
           fi
+          if grep -q '^OSV_SCANNER=' "${GITHUB_ENV}"; then
+            echo "::error::A failed download must not publish OSV_SCANNER."
+            exit 1
+          fi
+
+          # A successful download with incorrect bytes must fail verification.
+          mkdir -p "${root}/checksum-bin"
+          cat > "${root}/checksum-bin/curl" <<'EOF'
+          #!/usr/bin/env bash
+          while [[ $# -gt 0 ]]; do
+            if [[ "$1" == --output ]]; then
+              printf '%s\n' 'incorrect scanner bytes' > "$2"
+              exit 0
+            fi
+            shift
+          done
+          exit 1
+          EOF
+          chmod +x "${root}/checksum-bin/curl"
+          : > "${GITHUB_ENV}"
+          status=0
+          PATH="${root}/checksum-bin:${PATH}" run_step osv-install "${install_script}" \
+            > "${root}/checksum-failure.log" 2>&1 || status=$?
+          cat "${root}/checksum-failure.log"
+          if [[ "${status}" -eq 0 ]] \
+            || ! grep -Fq 'OSV scanner infrastructure error' "${root}/checksum-failure.log" \
+            || ! grep -Fq 'SHA-256' "${root}/checksum-failure.log" \
+            || grep -q '^OSV_SCANNER=' "${GITHUB_ENV}"; then
+            echo "::error::A checksum mismatch must fail with an infrastructure diagnostic and not publish OSV_SCANNER."
+            exit 1
+          fi
 
           # Use the real release and the gate's own installation code.
           : > "${GITHUB_ENV}"
@@ -451,8 +482,7 @@ jobs:
           : > "${GITHUB_OUTPUT}"
           run_step lockfile "${lockfile_script}"
           grep -qx 'exists=true' "${GITHUB_OUTPUT}"
-          # The upstream action treats the scanner's no-packages result as
-          # success; an otherwise valid empty uv lockfile must retain that result.
+          # A lockfile with no packages is clean; every other scanner error still fails.
           run_step osv-scan "${scan_script}"
 
           printf '%s\n' 'version = 1' 'revision = 3' 'requires-python = ">=3.9"' \

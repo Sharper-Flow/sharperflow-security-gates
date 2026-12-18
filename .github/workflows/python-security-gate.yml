@@ -207,7 +207,8 @@ jobs:
           {
             echo "## OSV dependency scan"
             echo ""
-            echo "If this job fails, see the OSV Scanner step log below for advisory IDs/URLs, affected packages, installed versions, and fixed versions when available."
+            echo "An OSV scanner infrastructure error in the Install OSV Scanner step means the scanner could not be downloaded or verified."
+            echo "Findings are in the OSV Scanner step log, including advisory IDs/URLs, affected packages, installed versions, and fixed versions when available."
             echo ""
             echo "Local reproduction:"
             echo '```bash'
@@ -248,8 +249,7 @@ jobs:
         env:
           LOCKFILE_PATH: ${{ inputs.lockfile-path }}
         run: |
-          # The upstream action maps exit 128 (no packages) to success.
-          # This flag preserves that behavior without masking other errors.
+          # A lockfile with no packages is clean; every other scanner error still fails.
           "${OSV_SCANNER}" scan source --lockfile="${LOCKFILE_PATH}" --format=table --allow-no-lockfiles
 
   secrets:
