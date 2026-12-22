@@ -4,10 +4,20 @@
   "runner": "check",
   "root": ".",
   "harness_files": ["scripts/test-gitleaks-scan.py"],
-  "support_files": [],
+  "support_files": [
+    "scripts/gitleaks-scan.sh",
+    "scripts/resolve-scan-range.sh",
+    "scripts/validate-scan-paths.sh",
+    ".github/actions/gitleaks/action.yml",
+    ".github/workflows/javascript-security-gate.yml",
+    ".github/workflows/python-security-gate.yml"
+  ],
   "cases": {
     "case:full-history-population": ["gitleaks-scan-regressions"],
-    "case:security-guards": ["gitleaks-scan-regressions"]
+    "case:security-guards": ["gitleaks-scan-regressions"],
+    "case:composite-action": ["gitleaks-scan-regressions"],
+    "case:scanner-failure-propagation": ["gitleaks-scan-regressions"],
+    "case:packaged-checkout-isolation": ["gitleaks-scan-regressions"]
   },
   "checks": [
     {

@@ -43,12 +43,15 @@ require **only** `Sharperflow CI Gate` (today web requires only `Build` — the 
 fast-checks/test jobs are not required; conformance fixes that by gating on the
 summary).
 
-## Gates included
+## Scanners included
+
+The reusable source gate runs these scanners in one `Security scan` job.
 
 - Semgrep JavaScript/TypeScript rules.
 - OSV Scanner against `bun.lock`.
 - Gitleaks secret scan.
-- Trivy filesystem scan for vulnerabilities, secrets, and IaC misconfig.
+- Trivy filesystem scan for vulnerabilities and IaC misconfig; Gitleaks owns
+  source secret scanning.
 
 ## Known tradeoffs
 
