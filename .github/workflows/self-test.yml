@@ -529,6 +529,41 @@ jobs:
       scan-paths: scripts/check-python-uv-guidance.py scripts/test-gitleaks-scan.py
       run-trivy-fs: false
 
+  javascript-gate-clean-fixture:
+    name: JavaScript gate regression on a clean fixture
+    permissions:
+      contents: read
+    uses: ./.github/workflows/javascript-security-gate.yml
+    with:
+      scan-mode: full
+      scan-paths: tests/fixtures/javascript-gate/index.js
+      lockfile-path: tests/fixtures/javascript-gate/bun.lock
+      run-trivy-fs: true
+
+  # A skipped scanner leaves the gate green, so read its step results.
+  javascript-gate-scanners-ran:
+    name: JavaScript gate ran every scanner
+    needs: javascript-gate-clean-fixture
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    permissions:
+      actions: read
+    steps:
+      - name: Assert every scanner step succeeded
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/jobs?per_page=100" > "${RUNNER_TEMP}/jobs.json"
+          for scanner in 'Run Gitleaks CLI' 'OSV Scanner' 'Run Trivy filesystem scanner' 'Semgrep security scan'; do
+            conclusion="$(jq -r --arg scanner "${scanner}" '
+              .jobs[]
+              | select(.name == "JavaScript gate regression on a clean fixture / Security scan")
+              | .steps[] | select(.name == $scanner) | .conclusion' "${RUNNER_TEMP}/jobs.json")"
+            echo "${scanner}: ${conclusion:-missing}"
+            test "${conclusion}" = success
+          done
+
   python-gate-scanner-enforcement:
     name: Python gate pipx home and scanner enforcement
     runs-on: ubuntu-latest
