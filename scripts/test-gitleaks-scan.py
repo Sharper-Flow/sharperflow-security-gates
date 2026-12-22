@@ -100,8 +100,9 @@ class GitleaksScanTests(unittest.TestCase):
         self.assertEqual(inputs["scan-mode"], "auto")
         outputs = {}
 
-        def run_composite():
+        def run_composite(merge_sha=None):
             outputs.clear()
+            log = ""
             for step in action["runs"]["steps"]:
                 self.assertEqual(step["working-directory"], "${{ github.workspace }}")
                 output_file = Path(self.temp.name) / "action-output"
@@ -114,7 +115,9 @@ class GitleaksScanTests(unittest.TestCase):
                 }
                 for key, value in step.get("env", {}).items():
                     expression = value.removeprefix("${{").removesuffix("}}").strip()
-                    if expression.startswith("inputs."):
+                    if expression == "github.sha":
+                        env[key] = merge_sha or self.git("rev-parse", "HEAD")
+                    elif expression.startswith("inputs."):
                         env[key] = str(inputs[expression.removeprefix("inputs.")])
                     else:
                         self.assertTrue(expression.startswith("steps.scan-range.outputs."))
@@ -122,9 +125,10 @@ class GitleaksScanTests(unittest.TestCase):
                 result = subprocess.run(["bash", "-e", "-o", "pipefail", "-c", step["run"]],
                                         cwd=self.repo, env=env, capture_output=True, text=True)
                 if result.returncode:
-                    return result.returncode, result.stdout + result.stderr
+                    return result.returncode, log + result.stdout + result.stderr
+                log += result.stdout + result.stderr
                 outputs.update(line.split("=", 1) for line in output_file.read_text().splitlines())
-            return 0, result.stdout + result.stderr
+            return 0, log
 
         def merge_change(branch, content=None):
             self.git("checkout", "-qb", branch)
@@ -145,6 +149,20 @@ class GitleaksScanTests(unittest.TestCase):
         status, output = run_composite()
         self.assertEqual(status, 1, output)
         self.assertIn("has no scannable commits", output)
+        # HEAD is a merge, but not this pull request's merge commit.
+        status, output = run_composite(merge_sha=self.root)
+        self.assertEqual(status, 1, output)
+        self.assertIn("running a full scan", output)
+        self.assertIn("leaks found", output)
+
+    def test_shallow_checkout_fails_closed(self):
+        shallow = Path(self.temp.name) / "shallow"
+        subprocess.run(["git", "clone", "-q", "--depth", "1", f"file://{self.repo}", str(shallow)],
+                       env=self.env, check=True)
+        self.repo = shallow
+        self.assertIn("needs full history", self.scan(1))
+        head = self.git("rev-parse", "HEAD")
+        self.assertIn("needs full history", self.scan(1, MODE="diff", BASE=head, HEAD=head))
 
     def assert_change_counts(self, full, diff=None):
         self.git("add", "-A")
@@ -329,7 +347,7 @@ class ScanPathValidationTests(unittest.TestCase):
 class GateFailurePropagationTests(unittest.TestCase):
     """Model GitHub's step status semantics against the shipped workflow YAML."""
 
-    def run_gate(self, path, failed):
+    def run_gate(self, path, failed, pre_job_failed=False):
         workflow = yaml.safe_load(path.read_text())
         jobs = workflow["jobs"]
         self.assertEqual(list(jobs), ["scan"])
@@ -337,7 +355,7 @@ class GateFailurePropagationTests(unittest.TestCase):
         self.assertNotIn("if", jobs["scan"])
         steps = jobs["scan"]["steps"]
         outcomes = {}
-        failed_job = False
+        failed_job = pre_job_failed
         for step in steps:
             self.assertNotIn("continue-on-error", step)
             condition = str(step.get("if", ""))
@@ -382,6 +400,19 @@ class GateFailurePropagationTests(unittest.TestCase):
                     self.assertEqual(outcomes.get(scanner), "failure", outcomes)
                     for later in scanners[index + 1:]:
                         self.assertEqual(outcomes.get(later), "success", outcomes)
+
+    def test_every_scanner_runs_on_success_and_after_an_image_pull_failure(self):
+        root = SCRIPT.parent.parent / ".github" / "workflows"
+        javascript = root / "javascript-security-gate.yml"
+        # Only the JavaScript gate has a container action to pull before its steps.
+        for path, pull_failed in [(javascript, False), (javascript, True),
+                                  (root / "python-security-gate.yml", False)]:
+            with self.subTest(path=path.name, pull_failed=pull_failed):
+                outcomes, failed = self.run_gate(path, "none", pre_job_failed=pull_failed)
+                self.assertEqual(failed, pull_failed)
+                scanners = {key: value for key, value in outcomes.items() if key.endswith("-scan")}
+                self.assertEqual(len(scanners), 4 if path == javascript else 5)
+                self.assertEqual(set(scanners.values()), {"success"}, outcomes)
 
     def test_setup_failures_fail_job_without_stopping_other_scanners(self):
         root = SCRIPT.parent.parent / ".github" / "workflows"

@@ -646,6 +646,16 @@ jobs:
           bash -e -o pipefail -c "${bandit_script}"
           SCAN_PATHS="${fixture}" bash -e -o pipefail -c "${bandit_script}"
 
+          # The caller's own Bandit excludes and a packaged config still apply.
+          mkdir legacy
+          cp .sharperflow-security-gates/configs/semgrep/python/fastapi-taint.py legacy/
+          printf '[bandit]\nexclude: ./legacy\n' > .bandit
+          bash -e -o pipefail -c "${bandit_script}"
+          rm .bandit
+          printf 'exclude_dirs: [legacy]\n' > .sharperflow-security-gates/bandit.yml
+          BANDIT_CONFIG=.sharperflow-security-gates/bandit.yml bash -e -o pipefail -c "${bandit_script}"
+          rm -r legacy .sharperflow-security-gates/bandit.yml
+
           # An explicit packaged target must not bypass Semgrep's --exclude.
           status=0
           SCAN_PATHS=.sharperflow-security-gates bash -e -o pipefail -c "${semgrep_script}" || status=$?

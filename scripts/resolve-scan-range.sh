@@ -9,6 +9,8 @@
 #   pull_request -> base=HEAD^1, head=HEAD^2 (parents of the merge ref; the
 #                   synthetic merge commit has no patch of its own, so
 #                   HEAD^1..HEAD would scan nothing)
+#                   When PR_MERGE_SHA is set and is not HEAD, the parents are
+#                   not the pull request's, so the result is full.
 #   merge_group  -> base=merge_group.base_sha, head=HEAD
 #   any other event, SCAN_MODE=full, or a base that does not resolve -> full
 set -euo pipefail
@@ -42,6 +44,11 @@ if [[ "${scan_mode}" == "full" ]]; then
 fi
 
 if [[ "${event_name}" == "pull_request" ]]; then
+  if [[ -n "${PR_MERGE_SHA:-}" && "$(resolve_commit HEAD)" != "${PR_MERGE_SHA}" ]]; then
+    echo "::notice::checkout is not the pull_request merge commit; running a full scan"
+    write_outputs full
+    exit 0
+  fi
   base="$(resolve_commit "HEAD^1")"
   head_commit="$(resolve_commit "HEAD^2")"
   if [[ -z "${base}" || -z "${head_commit}" ]]; then

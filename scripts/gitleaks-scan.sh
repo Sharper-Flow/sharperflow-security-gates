@@ -20,6 +20,14 @@ head="${HEAD:-}"
 image="${GITLEAKS_IMAGE:?GITLEAKS_IMAGE must be set}"
 config="${GITLEAKS_CONFIG:-}"
 
+# A shallow clone hides commits from both Gitleaks and the expected count, so
+# the two would agree on a partial scan.
+shallow="$(git rev-parse --is-shallow-repository)"
+if [[ "${shallow}" != "false" ]]; then
+  echo "::error::gitleaks needs full history; check out with fetch-depth: 0"
+  exit 1
+fi
+
 scannable_commits() {
   # Parse patch structure, not added-line counts: a surviving file can yield an
   # empty addition fragment. Patch bodies stay in the pipe, never in gate logs.

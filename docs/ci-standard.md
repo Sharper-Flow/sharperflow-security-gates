@@ -363,6 +363,8 @@ pilot. The "measure before making it required" phase is over.
   `Security scan`, with Gitleaks, OSV, Trivy and Semgrep in that order;
   Python also runs Bandit. A failed scanner or its setup fails the job, while
   independent later scanners still run unless the workflow is cancelled.
+  Each Gitleaks or OSV scan step stops after 8 minutes, each Trivy, Semgrep or
+  Bandit scan step after 10, and the whole job after 20.
   Combining the scanners avoids GitHub's per-job minute rounding; successful
   runs take the sum of scanner times rather than running them in parallel.
   The former per-scanner job contexts are no longer emitted. Branch protection
@@ -427,12 +429,14 @@ use that release's version comment:
   uses: Sharper-Flow/sharperflow-security-gates/.github/actions/gitleaks@<full-release-sha> # vX.Y.Z
 ```
 
-The checkout MUST use `fetch-depth: 0`. Inputs are `scan-mode` (`auto` by
-default), `gitleaks-image` (default `zricethezav/gitleaks:v8.30.0`) and
+The checkout MUST use `fetch-depth: 0`; a shallow checkout fails. Inputs are
+`scan-mode` (`auto` by default), `gitleaks-image` (default
+`zricethezav/gitleaks:v8.30.0`) and
 `gitleaks-config` (empty by default, otherwise a caller-relative path).
 The action uses the same range resolver and fail-closed Gitleaks wrapper as the
-source gates. In `auto`, a PR with unresolvable merge parents falls back to a
-full-history scan; an empty or unscannable diff fails closed.
+source gates. In `auto`, a PR with unresolvable merge parents, or a checkout
+of any commit other than the PR merge commit, falls back to a full-history scan;
+an empty or unscannable diff fails closed.
 
 ---
 

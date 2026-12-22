@@ -19,6 +19,8 @@ runs:
       working-directory: ${{ github.workspace }}
       env:
         SCAN_MODE: ${{ inputs.scan-mode }}
+        # The caller owns the checkout and may have chosen another ref.
+        PR_MERGE_SHA: ${{ github.sha }}
       run: '"${GITHUB_ACTION_PATH}/../../../scripts/resolve-scan-range.sh"'
 
     - name: Run Gitleaks CLI

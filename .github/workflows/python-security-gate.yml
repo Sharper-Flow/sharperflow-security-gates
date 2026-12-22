@@ -136,6 +136,7 @@ jobs:
 
       - name: Run Gitleaks CLI
         id: gitleaks-scan
+        timeout-minutes: 8
         if: ${{ !cancelled() && steps.checkout.outcome == 'success' && steps.rules.outcome == 'success' && steps.scan-range.outcome == 'success' }}
         env:
           GITLEAKS_IMAGE: ${{ inputs.gitleaks-image }}
@@ -205,6 +206,7 @@ jobs:
 
       - name: OSV Scanner
         id: osv-scan
+        timeout-minutes: 8
         if: ${{ !cancelled() && steps.checkout.outcome == 'success' && steps.lockfile.outcome == 'success' && steps.lockfile.outputs.exists == 'true' && steps.osv-install.outcome == 'success' }}
         env:
           LOCKFILE_PATH: ${{ inputs.lockfile-path }}
@@ -221,6 +223,7 @@ jobs:
 
       - name: Run Trivy filesystem scanner
         id: trivy-scan
+        timeout-minutes: 10
         if: ${{ !cancelled() && steps.checkout.outcome == 'success' && inputs.run-trivy-fs && steps.trivy-reserve.outcome == 'success' }}
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
@@ -290,6 +293,7 @@ jobs:
 
       - name: Semgrep security scan
         id: semgrep-scan
+        timeout-minutes: 10
         if: ${{ !cancelled() && steps.checkout.outcome == 'success' && steps.rules.outcome == 'success' && steps.semgrep-range.outcome == 'success' && steps.pipx-install.outcome == 'success' }}
         env:
           SEMGREP_CONFIGS: ${{ inputs.semgrep-configs }}
@@ -324,6 +328,7 @@ jobs:
 
       - name: Bandit high-signal scan
         id: bandit-scan
+        timeout-minutes: 10
         if: ${{ !cancelled() && steps.checkout.outcome == 'success' && steps.rules.outcome == 'success' && steps.pipx-install.outcome == 'success' }}
         env:
           BANDIT_CONFIG: ${{ inputs.bandit-config }}
@@ -333,13 +338,16 @@ jobs:
           # shellcheck disable=SC2153 # Provided by workflow env.
           read -r -a scan_paths <<< "${SCAN_PATHS}"
           bash .sharperflow-security-gates/scripts/validate-scan-paths.sh "${scan_paths[@]}"
-          bandit_args=(
-            -r "${scan_paths[@]}" -lll -iii
-            # Bandit sees bare, `./`-prefixed or absolute paths depending on
-            # the caller's scan target.
-            -x '.sharperflow-security-gates/*,*/.sharperflow-security-gates/*'
-          )
+          bandit_args=(-r "${scan_paths[@]}" -lll -iii)
+          # Bandit's -x would override the caller's `.bandit` excludes, so move
+          # the packaged checkout out of the tree while Bandit runs. Copy the
+          # config first because it may come from that checkout.
+          aside="$(mktemp -d "${RUNNER_TEMP}/bandit.XXXXXX")"
           if [[ -n "${BANDIT_CONFIG}" && -f "${BANDIT_CONFIG}" ]]; then
-            bandit_args+=(-c "${BANDIT_CONFIG}")
+            config="${aside}/$(basename -- "${BANDIT_CONFIG}")"
+            cp -- "${BANDIT_CONFIG}" "${config}"
+            bandit_args+=(-c "${config}")
           fi
+          mv .sharperflow-security-gates "${aside}/packaged-rules"
+          trap 'mv "${aside}/packaged-rules" .sharperflow-security-gates' EXIT
           python -m pipx run --spec 'bandit[toml]' bandit "${bandit_args[@]}"

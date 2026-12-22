@@ -114,7 +114,8 @@ the full SHA of a release that contains this action and its version comment:
 The action accepts `scan-mode` (default `auto`), `gitleaks-image` (default
 `zricethezav/gitleaks:v8.30.0`) and `gitleaks-config` (default empty). It uses
 the same fail-closed range and scan scripts as the source gates. An unresolved
-PR base falls back to full history; an empty or unscannable diff fails closed.
+PR base, or a checkout other than the PR merge commit, falls back to full history.
+A shallow checkout or an empty or unscannable diff fails closed.
 See the [example](examples/gitleaks-pr-step.md) and
 [standard](docs/ci-standard.md#pr-only-secret-scanning-in-an-existing-job).
 

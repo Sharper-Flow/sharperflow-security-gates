@@ -15,7 +15,8 @@ steps:
 ```
 
 `scan-mode: auto` scans the pull-request merge-parent range. If the parents do
-not resolve, the action scans full history instead; an empty or unscannable
-diff fails closed. The optional `gitleaks-image` and `gitleaks-config` inputs
+not resolve, or the checkout is not the pull-request merge commit, the action
+scans full history instead. A shallow checkout or an empty or unscannable diff
+fails closed. The optional `gitleaks-image` and `gitleaks-config` inputs
 override the pinned image and caller-relative config. This step does not replace
 the required source gate in the [CI standard](../docs/ci-standard.md#3-security-gate-permanent-and-required).
