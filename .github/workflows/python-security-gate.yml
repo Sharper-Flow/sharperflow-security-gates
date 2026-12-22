@@ -102,6 +102,7 @@ jobs:
     steps:
       - name: Checkout caller repository
         id: checkout
+        timeout-minutes: 5
         uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
         with:
           # Full history: Semgrep baseline diffing and the Gitleaks scan range
@@ -119,6 +120,7 @@ jobs:
       # Scanners exclude this checkout.
       - name: Checkout Sharperflow packaged rules
         id: rules
+        timeout-minutes: 2
         if: ${{ !cancelled() && steps.checkout.outcome == 'success' && steps.reserve.outcome == 'success' }}
         uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
         with:
@@ -179,6 +181,7 @@ jobs:
 
       - name: Install OSV Scanner
         id: osv-install
+        timeout-minutes: 5
         if: ${{ !cancelled() && steps.checkout.outcome == 'success' && steps.lockfile.outcome == 'success' && steps.lockfile.outputs.exists == 'true' }}
         env:
           OSV_VERSION: v2.3.8
@@ -274,6 +277,7 @@ jobs:
 
       - name: Set up Python
         id: python
+        timeout-minutes: 3
         if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
         uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6
         with:
@@ -288,6 +292,7 @@ jobs:
 
       - name: Install pipx runner
         id: pipx-install
+        timeout-minutes: 3
         if: ${{ !cancelled() && steps.checkout.outcome == 'success' && steps.pipx-home.outcome == 'success' }}
         run: python -m pip install --user pipx
 

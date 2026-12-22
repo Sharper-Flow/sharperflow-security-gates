@@ -15,7 +15,7 @@ steps:
 ```
 
 `scan-mode: auto` scans the pull-request merge-parent range. If the parents do
-not resolve, or the checkout is not the pull-request merge commit, the action
+not resolve, or the checkout is not the event's merge commit, the action
 scans full history instead. A shallow checkout or an empty or unscannable diff
 fails closed. The optional `gitleaks-image` and `gitleaks-config` inputs
 override the pinned image and caller-relative config. This step does not replace

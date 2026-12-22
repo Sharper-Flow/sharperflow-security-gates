@@ -364,7 +364,9 @@ pilot. The "measure before making it required" phase is over.
   Python also runs Bandit. A failed scanner or its setup fails the job, while
   independent later scanners still run unless the workflow is cancelled.
   Each Gitleaks or OSV scan step stops after 8 minutes, each Trivy, Semgrep or
-  Bandit scan step after 10, and the whole job after 20.
+  Bandit scan step after 10, and the whole job after 20. Setup steps that use
+  the network stop after 2 to 5 minutes. Two hung scanners can still use up the
+  20-minute job limit; the job then fails and later scanners do not run.
   Combining the scanners avoids GitHub's per-job minute rounding; successful
   runs take the sum of scanner times rather than running them in parallel.
   The former per-scanner job contexts are no longer emitted. Branch protection
@@ -434,9 +436,9 @@ The checkout MUST use `fetch-depth: 0`; a shallow checkout fails. Inputs are
 `zricethezav/gitleaks:v8.30.0`) and
 `gitleaks-config` (empty by default, otherwise a caller-relative path).
 The action uses the same range resolver and fail-closed Gitleaks wrapper as the
-source gates. In `auto`, a PR with unresolvable merge parents, or a checkout
-of any commit other than the PR merge commit, falls back to a full-history scan;
-an empty or unscannable diff fails closed.
+source gates. In `auto`, a `pull_request` or `merge_group` run whose base does
+not resolve, or whose checkout is not the event's commit (`github.sha`), falls
+back to a full-history scan; an empty or unscannable diff fails closed.
 
 ---
 

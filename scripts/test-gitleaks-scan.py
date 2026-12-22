@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Exercise the real pinned scanner on disposable histories and wrapper failures."""
 
+import json
 import os
 import re
 from pathlib import Path
@@ -154,6 +155,35 @@ class GitleaksScanTests(unittest.TestCase):
         self.assertEqual(status, 1, output)
         self.assertIn("running a full scan", output)
         self.assertIn("leaks found", output)
+
+    def resolve_merge_group(self, base, event_sha):
+        """Run the composite's own range step for a merge_group event."""
+        action_path = SCRIPT.parent.parent / ".github" / "actions" / "gitleaks"
+        step = yaml.safe_load((action_path / "action.yml").read_text())["runs"]["steps"][0]
+        values = {"${{ inputs.scan-mode }}": "auto", "${{ github.sha }}": event_sha}
+        event = Path(self.temp.name) / "event.json"
+        event.write_text(json.dumps({"merge_group": {"base_sha": base}}))
+        output = Path(self.temp.name) / "range-output"
+        output.write_text("")
+        env = self.env | {key: values[value] for key, value in step["env"].items()} | {
+            "GITHUB_ACTION_PATH": str(action_path),
+            "GITHUB_EVENT_NAME": "merge_group",
+            "GITHUB_EVENT_PATH": str(event),
+            "GITHUB_OUTPUT": str(output),
+        }
+        subprocess.run(["bash", "-e", "-o", "pipefail", "-c", step["run"]],
+                       cwd=self.repo, env=env, check=True, capture_output=True)
+        return dict(line.split("=", 1) for line in output.read_text().splitlines())
+
+    def test_merge_group_with_event_commit_checked_out_scans_diff(self):
+        self.assertEqual(self.resolve_merge_group(self.root, self.main),
+                         {"mode": "diff", "base": self.root, "head": self.main})
+
+    def test_merge_group_with_unrelated_ref_checked_out_scans_full(self):
+        self.git("checkout", "-qb", "unrelated", self.root)
+        self.commit("unrelated", "unrelated.txt")
+        self.assertEqual(self.resolve_merge_group(self.root, self.main),
+                         {"mode": "full", "base": "", "head": ""})
 
     def test_shallow_checkout_fails_closed(self):
         shallow = Path(self.temp.name) / "shallow"

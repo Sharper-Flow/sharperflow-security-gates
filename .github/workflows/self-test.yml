@@ -585,10 +585,11 @@ jobs:
           PY
 
       # configs/semgrep/python/fastapi-taint.py is the packaged taint rules' test
-      # file: inert code that is never executed and carries known findings. Each
-      # scanner runs once, as in the gate: pipx reuses a cached run environment
-      # only when it trusts the base interpreter, and the image keeps Python under
-      # a world-writable /opt.
+      # file: inert code that is never executed and carries known findings. pipx
+      # reuses a cached run environment only when it trusts the base interpreter,
+      # and the image keeps Python under a world-writable /opt. The next two steps
+      # therefore run each scanner once per pipx home, as in the gate; the
+      # isolation step gives every run its own home.
       - name: Assert Semgrep fails the inert finding at the gate's flags
         run: |
           set -euo pipefail
@@ -641,31 +642,44 @@ jobs:
           export SEMGREP_ADDITIONAL_CONFIGS=''
           cd "${fixture}"
 
+          run_gate() {
+            # usage: run_gate SCRIPT [ENV=VAL ...]; uses a fresh pipx home
+            local script="$1" home
+            shift
+            home="$(mktemp -d "${RUNNER_TEMP}/pipx-isolation.XXXXXX")"
+            env "$@" PIPX_HOME="${home}" bash -e -o pipefail -c "${script}"
+          }
+          expect_failure() {
+            # usage: expect_failure TEXT SCRIPT [ENV=VAL ...]
+            # pipx errors also exit 1, so the intended message must appear too.
+            local text="$1" log="${RUNNER_TEMP}/isolation-failure.log" status=0
+            shift
+            run_gate "$@" > "${log}" 2>&1 || status=$?
+            cat "${log}"
+            test "${status}" -eq 1
+            grep -Fq -- "${text}" "${log}"
+          }
+
           # The packaged fixture has findings; neither scanner may report them.
-          bash -e -o pipefail -c "${semgrep_script}"
-          bash -e -o pipefail -c "${bandit_script}"
-          SCAN_PATHS="${fixture}" bash -e -o pipefail -c "${bandit_script}"
+          run_gate "${semgrep_script}"
+          run_gate "${bandit_script}"
+          run_gate "${bandit_script}" SCAN_PATHS="${fixture}"
 
           # The caller's own Bandit excludes and a packaged config still apply.
           mkdir legacy
           cp .sharperflow-security-gates/configs/semgrep/python/fastapi-taint.py legacy/
           printf '[bandit]\nexclude: ./legacy\n' > .bandit
-          bash -e -o pipefail -c "${bandit_script}"
+          run_gate "${bandit_script}"
           rm .bandit
           printf 'exclude_dirs: [legacy]\n' > .sharperflow-security-gates/bandit.yml
-          BANDIT_CONFIG=.sharperflow-security-gates/bandit.yml bash -e -o pipefail -c "${bandit_script}"
+          run_gate "${bandit_script}" BANDIT_CONFIG=.sharperflow-security-gates/bandit.yml
           rm -r legacy .sharperflow-security-gates/bandit.yml
 
           # An explicit packaged target must not bypass Semgrep's --exclude.
-          status=0
-          SCAN_PATHS=.sharperflow-security-gates bash -e -o pipefail -c "${semgrep_script}" || status=$?
-          test "${status}" -ne 0
+          expect_failure 'scan-paths must not target the packaged rules checkout' \
+            "${semgrep_script}" SCAN_PATHS=.sharperflow-security-gates
 
           # The same fixture in the caller tree must still fail both scanners.
           cp .sharperflow-security-gates/configs/semgrep/python/fastapi-taint.py app.py
-          status=0
-          bash -e -o pipefail -c "${semgrep_script}" || status=$?
-          test "${status}" -ne 0
-          status=0
-          bash -e -o pipefail -c "${bandit_script}" || status=$?
-          test "${status}" -ne 0
+          expect_failure sharperflow-fastapi-tainted-process "${semgrep_script}"
+          expect_failure 'Issue: [B602' "${bandit_script}"
