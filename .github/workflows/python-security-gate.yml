@@ -76,7 +76,7 @@ on:
       gitleaks-config:
         description: |
           Relative path to the caller's Gitleaks config (e.g. `.gitleaks.toml`).
-          When set, the Gitleaks job mounts the config into the container and
+          When set, the Gitleaks scan mounts the config into the container and
           passes `--config <path>` so caller-defined `[allowlist]` rules are
           respected. Empty (default) runs Gitleaks with built-in rules only.
         required: false
@@ -95,99 +95,62 @@ permissions:
   contents: read
 
 jobs:
-  semgrep-bandit:
-    name: Semgrep + Bandit
+  scan:
+    name: Security scan
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 20
     steps:
       - name: Checkout caller repository
+        id: checkout
+        timeout-minutes: 5
         uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
         with:
-          # Baseline diffing needs real history; shallow clones break Semgrep
-          # baseline git operations.
+          # Full history: Semgrep baseline diffing and the Gitleaks scan range
+          # break on a shallow clone.
           fetch-depth: 0
+          persist-credentials: false
 
+      # The packaged-rules checkout replaces this path; fail instead of
+      # deleting caller content that already uses the name.
+      - name: Reserve packaged rules path
+        id: reserve
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        run: test ! -e .sharperflow-security-gates
+
+      # Scanners exclude this checkout.
       - name: Checkout Sharperflow packaged rules
+        id: rules
+        timeout-minutes: 2
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' && steps.reserve.outcome == 'success' }}
         uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
         with:
           repository: ${{ job.workflow_repository }}
           ref: ${{ job.workflow_sha }}
           path: .sharperflow-security-gates
+          persist-credentials: false
 
       - name: Resolve scan range
         id: scan-range
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' && steps.rules.outcome == 'success' }}
         env:
           SCAN_MODE: ${{ inputs.scan-mode }}
         run: .sharperflow-security-gates/scripts/resolve-scan-range.sh
 
-      - name: Set up Python
-        uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6
-        with:
-          python-version: ${{ inputs.python-version }}
-
-      # The image's PIPX_HOME=/opt/pipx sits under a world-writable /opt, and pipx
-      # 1.19.3+ refuses to create environments where another account can write.
-      - name: Point pipx at a private home
-        run: echo "PIPX_HOME=${RUNNER_TEMP}/pipx" >> "${GITHUB_ENV}"
-
-      - name: Install pipx runner
-        run: python -m pip install --user pipx
-
-      - name: Semgrep security scan
+      - name: Run Gitleaks CLI
+        id: gitleaks-scan
+        timeout-minutes: 8
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' && steps.rules.outcome == 'success' && steps.scan-range.outcome == 'success' }}
         env:
-          SEMGREP_CONFIGS: ${{ inputs.semgrep-configs }}
-          SEMGREP_ADDITIONAL_CONFIGS: ${{ inputs.semgrep-additional-configs }}
-          SEMGREP_EXCLUDES: ${{ inputs.semgrep-excludes }}
-          SCAN_PATHS: ${{ inputs.scan-paths }}
-          SCAN_DIFF_BASE: ${{ steps.scan-range.outputs.base }}
-        run: |
-          set -euo pipefail
-          config_args=()
-          for config in ${SEMGREP_CONFIGS}; do
-            config_args+=(--config "${config}")
-          done
-          for config in ${SEMGREP_ADDITIONAL_CONFIGS}; do
-            config_args+=(--config "${config}")
-          done
-
-          exclude_args=()
-          for path in ${SEMGREP_EXCLUDES}; do
-            exclude_args+=(--exclude "${path}")
-          done
-
-          baseline_args=()
-          if [[ -n "${SCAN_DIFF_BASE}" ]]; then
-            baseline_args+=(--baseline-commit "${SCAN_DIFF_BASE}")
-          fi
-
-          # shellcheck disable=SC2153 # Provided by workflow env.
-          read -r -a scan_paths <<< "${SCAN_PATHS}"
-          python -m pipx run semgrep "${config_args[@]}" --error "${exclude_args[@]}" "${baseline_args[@]}" "${scan_paths[@]}"
-
-      - name: Bandit high-signal scan
-        env:
-          BANDIT_CONFIG: ${{ inputs.bandit-config }}
-          SCAN_PATHS: ${{ inputs.scan-paths }}
-        run: |
-          set -euo pipefail
-          # shellcheck disable=SC2153 # Provided by workflow env.
-          read -r -a scan_paths <<< "${SCAN_PATHS}"
-          bandit_args=(-r "${scan_paths[@]}" -lll -iii)
-          if [[ -n "${BANDIT_CONFIG}" && -f "${BANDIT_CONFIG}" ]]; then
-            bandit_args+=(-c "${BANDIT_CONFIG}")
-          fi
-          python -m pipx run --spec 'bandit[toml]' bandit "${bandit_args[@]}"
-
-  dependencies:
-    name: OSV dependency scan
-    runs-on: ubuntu-latest
-    timeout-minutes: 8
-    steps:
-      - name: Checkout caller repository
-        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
+          GITLEAKS_IMAGE: ${{ inputs.gitleaks-image }}
+          GITLEAKS_CONFIG: ${{ inputs.gitleaks-config }}
+          MODE: ${{ steps.scan-range.outputs.mode }}
+          BASE: ${{ steps.scan-range.outputs.base }}
+          HEAD: ${{ steps.scan-range.outputs.head }}
+        run: .sharperflow-security-gates/scripts/gitleaks-scan.sh
 
       - name: Check lockfile exists
         id: lockfile
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
         env:
           LOCKFILE_PATH: ${{ inputs.lockfile-path }}
         run: |
@@ -199,7 +162,7 @@ jobs:
           fi
 
       - name: OSV remediation help
-        if: steps.lockfile.outputs.exists == 'true'
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' && steps.lockfile.outcome == 'success' && steps.lockfile.outputs.exists == 'true' }}
         env:
           LOCKFILE_PATH: ${{ inputs.lockfile-path }}
         run: |
@@ -218,7 +181,8 @@ jobs:
 
       - name: Install OSV Scanner
         id: osv-install
-        if: steps.lockfile.outputs.exists == 'true'
+        timeout-minutes: 5
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' && steps.lockfile.outcome == 'success' && steps.lockfile.outputs.exists == 'true' }}
         env:
           OSV_VERSION: v2.3.8
           OSV_DOWNLOAD_URL: https://github.com/google/osv-scanner/releases/download/v2.3.8/osv-scanner_linux_amd64
@@ -245,57 +209,29 @@ jobs:
 
       - name: OSV Scanner
         id: osv-scan
-        if: steps.lockfile.outputs.exists == 'true'
+        timeout-minutes: 8
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' && steps.lockfile.outcome == 'success' && steps.lockfile.outputs.exists == 'true' && steps.osv-install.outcome == 'success' }}
         env:
           LOCKFILE_PATH: ${{ inputs.lockfile-path }}
         run: |
           # A lockfile with no packages is clean; every other scanner error still fails.
           "${OSV_SCANNER}" scan source --lockfile="${LOCKFILE_PATH}" --format=table --allow-no-lockfiles
 
-  secrets:
-    name: Gitleaks secret scan
-    runs-on: ubuntu-latest
-    timeout-minutes: 8
-    steps:
-      - name: Checkout caller repository
-        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
-        with:
-          fetch-depth: 0
-
-      - name: Checkout Sharperflow packaged rules
-        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
-        with:
-          repository: ${{ job.workflow_repository }}
-          ref: ${{ job.workflow_sha }}
-          path: .sharperflow-security-gates
-
-      - name: Resolve scan range
-        id: scan-range
-        env:
-          SCAN_MODE: ${{ inputs.scan-mode }}
-        run: .sharperflow-security-gates/scripts/resolve-scan-range.sh
-
-      - name: Run Gitleaks CLI
-        env:
-          GITLEAKS_IMAGE: ${{ inputs.gitleaks-image }}
-          GITLEAKS_CONFIG: ${{ inputs.gitleaks-config }}
-          MODE: ${{ steps.scan-range.outputs.mode }}
-          BASE: ${{ steps.scan-range.outputs.base }}
-          HEAD: ${{ steps.scan-range.outputs.head }}
-        run: .sharperflow-security-gates/scripts/gitleaks-scan.sh
-
-  trivy-fs:
-    name: Trivy filesystem scan
-    if: inputs.run-trivy-fs
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    steps:
-      - name: Checkout caller repository
-        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
+      # trivy-action uses these workspace filenames internally. Refuse to
+      # overwrite caller files; remove scanner-created files before Semgrep.
+      - name: Reserve Trivy scratch paths
+        id: trivy-reserve
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' && inputs.run-trivy-fs }}
+        run: test ! -e trivy_envs.txt && test ! -e trivyignores
 
       - name: Run Trivy filesystem scanner
+        id: trivy-scan
+        timeout-minutes: 10
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' && inputs.run-trivy-fs && steps.trivy-reserve.outcome == 'success' }}
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
+          skip-dirs: .sharperflow-security-gates
+          cache-dir: ${{ runner.temp }}/trivy-cache
           scan-type: fs
           scan-ref: .
           scanners: vuln,misconfig
@@ -305,22 +241,118 @@ jobs:
           hide-progress: true
           trivyignores: ${{ inputs.trivy-ignorefile }}
 
+      - name: Remove Trivy scratch files
+        if: ${{ !cancelled() && steps.trivy-reserve.outcome == 'success' }}
+        run: rm -f -- trivy_envs.txt trivyignores
+
       - name: Generate SBOM
-        if: inputs.sbom-format != ''
+        id: sbom
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' && inputs.run-trivy-fs && inputs.sbom-format != '' && steps.trivy-scan.outcome == 'success' }}
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
+          skip-dirs: .sharperflow-security-gates
+          cache-dir: ${{ runner.temp }}/trivy-cache
           scan-type: fs
           scan-ref: .
           scanners: vuln,misconfig
           format: ${{ inputs.sbom-format }}
-          output: sbom-${{ inputs.sbom-format }}.json
+          output: ${{ runner.temp }}/sbom-${{ inputs.sbom-format }}.json
           hide-progress: true
 
       - name: Upload SBOM artifact
-        if: inputs.sbom-format != ''
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' && inputs.run-trivy-fs && inputs.sbom-format != '' && steps.sbom.outcome == 'success' }}
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
         with:
           name: sbom-${{ inputs.sbom-format }}
-          path: sbom-${{ inputs.sbom-format }}.json
+          path: ${{ runner.temp }}/sbom-${{ inputs.sbom-format }}.json
           retention-days: 14
           if-no-files-found: error
+
+      - name: Resolve Semgrep scan range
+        id: semgrep-range
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' && steps.rules.outcome == 'success' }}
+        env:
+          SCAN_MODE: ${{ inputs.scan-mode }}
+        run: .sharperflow-security-gates/scripts/resolve-scan-range.sh
+
+      - name: Set up Python
+        id: python
+        timeout-minutes: 3
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6
+        with:
+          python-version: ${{ inputs.python-version }}
+
+      # The image's PIPX_HOME=/opt/pipx sits under a world-writable /opt, and pipx
+      # 1.19.3+ refuses to create environments where another account can write.
+      - name: Point pipx at a private home
+        id: pipx-home
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' && steps.python.outcome == 'success' }}
+        run: echo "PIPX_HOME=${RUNNER_TEMP}/pipx" >> "${GITHUB_ENV}"
+
+      - name: Install pipx runner
+        id: pipx-install
+        timeout-minutes: 3
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' && steps.pipx-home.outcome == 'success' }}
+        run: python -m pip install --user pipx
+
+      - name: Semgrep security scan
+        id: semgrep-scan
+        timeout-minutes: 10
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' && steps.rules.outcome == 'success' && steps.semgrep-range.outcome == 'success' && steps.pipx-install.outcome == 'success' }}
+        env:
+          SEMGREP_CONFIGS: ${{ inputs.semgrep-configs }}
+          SEMGREP_ADDITIONAL_CONFIGS: ${{ inputs.semgrep-additional-configs }}
+          SEMGREP_EXCLUDES: ${{ inputs.semgrep-excludes }}
+          SCAN_PATHS: ${{ inputs.scan-paths }}
+          SCAN_DIFF_BASE: ${{ steps.semgrep-range.outputs.base }}
+        run: |
+          set -euo pipefail
+          config_args=()
+          for config in ${SEMGREP_CONFIGS}; do
+            config_args+=(--config "${config}")
+          done
+          for config in ${SEMGREP_ADDITIONAL_CONFIGS}; do
+            config_args+=(--config "${config}")
+          done
+
+          exclude_args=(--exclude .sharperflow-security-gates)
+          for path in ${SEMGREP_EXCLUDES}; do
+            exclude_args+=(--exclude "${path}")
+          done
+
+          baseline_args=()
+          if [[ -n "${SCAN_DIFF_BASE}" ]]; then
+            baseline_args+=(--baseline-commit "${SCAN_DIFF_BASE}")
+          fi
+
+          # shellcheck disable=SC2153 # Provided by workflow env.
+          read -r -a scan_paths <<< "${SCAN_PATHS}"
+          bash .sharperflow-security-gates/scripts/validate-scan-paths.sh "${scan_paths[@]}"
+          python -m pipx run semgrep "${config_args[@]}" --error "${exclude_args[@]}" "${baseline_args[@]}" "${scan_paths[@]}"
+
+      - name: Bandit high-signal scan
+        id: bandit-scan
+        timeout-minutes: 10
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' && steps.rules.outcome == 'success' && steps.pipx-install.outcome == 'success' }}
+        env:
+          BANDIT_CONFIG: ${{ inputs.bandit-config }}
+          SCAN_PATHS: ${{ inputs.scan-paths }}
+        run: |
+          set -euo pipefail
+          # shellcheck disable=SC2153 # Provided by workflow env.
+          read -r -a scan_paths <<< "${SCAN_PATHS}"
+          bash .sharperflow-security-gates/scripts/validate-scan-paths.sh "${scan_paths[@]}"
+          bandit_args=(-r "${scan_paths[@]}" -lll -iii)
+          # Bandit's -x would override the caller's `.bandit` excludes, so move
+          # the packaged checkout out of the tree while Bandit runs. Copy the
+          # config first because it may come from that checkout.
+          aside="$(mktemp -d "${RUNNER_TEMP}/bandit.XXXXXX")"
+          if [[ -n "${BANDIT_CONFIG}" && -f "${BANDIT_CONFIG}" ]]; then
+            config="${aside}/$(basename -- "${BANDIT_CONFIG}")"
+            cp -- "${BANDIT_CONFIG}" "${config}"
+            bandit_args+=(-c "${config}")
+          fi
+          mv .sharperflow-security-gates "${aside}/packaged-rules"
+          trap 'mv "${aside}/packaged-rules" .sharperflow-security-gates' EXIT
+          python -m pipx run --spec 'bandit[toml]' bandit "${bandit_args[@]}"

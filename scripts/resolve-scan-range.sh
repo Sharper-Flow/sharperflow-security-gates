@@ -11,6 +11,11 @@
 #                   HEAD^1..HEAD would scan nothing)
 #   merge_group  -> base=merge_group.base_sha, head=HEAD
 #   any other event, SCAN_MODE=full, or a base that does not resolve -> full
+#
+# EVENT_SHA is the event's commit (github.sha). When it is set and is not HEAD,
+# a pull_request or merge_group range would not be the event's, so the result
+# is full. Set it wherever the caller owns the checkout. The source gates leave
+# it unset because their own default checkout is always that commit.
 set -euo pipefail
 
 : "${GITHUB_OUTPUT:?GITHUB_OUTPUT must be set}"
@@ -39,6 +44,14 @@ resolve_commit() {
 if [[ "${scan_mode}" == "full" ]]; then
   write_outputs full
   exit 0
+fi
+
+if [[ "${event_name}" == "pull_request" || "${event_name}" == "merge_group" ]]; then
+  if [[ -n "${EVENT_SHA:-}" && "$(resolve_commit HEAD)" != "${EVENT_SHA}" ]]; then
+    echo "::notice::checkout is not the ${event_name} event's commit; running a full scan"
+    write_outputs full
+    exit 0
+  fi
 fi
 
 if [[ "${event_name}" == "pull_request" ]]; then

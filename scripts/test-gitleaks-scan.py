@@ -1,12 +1,16 @@
 #!/usr/bin/env python3
 """Exercise the real pinned scanner on disposable histories and wrapper failures."""
 
+import json
 import os
+import re
 from pathlib import Path
 import subprocess
 import tempfile
 import unittest
 import zipfile
+
+import yaml
 
 
 SCRIPT = Path(__file__).resolve().with_name("gitleaks-scan.sh")
@@ -75,6 +79,120 @@ class GitleaksScanTests(unittest.TestCase):
     def test_full_counts_branch_tag_merge_and_empty_history(self):
         self.off_head_history()
         self.scan(0, count=5)
+
+    def test_packaged_checkout_does_not_change_gitleaks_population(self):
+        nested = self.repo / ".sharperflow-security-gates"
+        nested.mkdir()
+        subprocess.run(["git", "init", "-q", "-b", "main", str(nested)],
+                       env=self.env, check=True)
+        token = "ghp_" + "R9aLq3XzV7mK2pT8wN4yB6cD1fH5jS0uE3gA"
+        (nested / "fixture.txt").write_text(f'token = "{token}"\n')
+        subprocess.run(["git", "-C", str(nested), "add", "fixture.txt"],
+                       env=self.env, check=True)
+        subprocess.run(["git", "-C", str(nested), "commit", "-qm", "nested"],
+                       env=self.env, check=True)
+        self.scan(0, count=2)
+        self.scan(0, count=1, MODE="diff", BASE=self.root, HEAD=self.main)
+
+    def test_composite_runs_real_scripts_for_clean_secret_and_empty_diffs(self):
+        action_path = SCRIPT.parent.parent / ".github" / "actions" / "gitleaks"
+        action = yaml.safe_load((action_path / "action.yml").read_text())
+        inputs = {name: spec.get("default", "") for name, spec in action["inputs"].items()}
+        self.assertEqual(inputs["scan-mode"], "auto")
+        outputs = {}
+
+        def run_composite(merge_sha=None):
+            outputs.clear()
+            log = ""
+            for step in action["runs"]["steps"]:
+                self.assertEqual(step["working-directory"], "${{ github.workspace }}")
+                output_file = Path(self.temp.name) / "action-output"
+                output_file.write_text("")
+                env = self.env | {
+                    "GITHUB_ACTION_PATH": str(action_path),
+                    "GITHUB_WORKSPACE": str(self.repo),
+                    "GITHUB_OUTPUT": str(output_file),
+                    "GITHUB_EVENT_NAME": "pull_request",
+                }
+                for key, value in step.get("env", {}).items():
+                    expression = value.removeprefix("${{").removesuffix("}}").strip()
+                    if expression == "github.sha":
+                        env[key] = merge_sha or self.git("rev-parse", "HEAD")
+                    elif expression.startswith("inputs."):
+                        env[key] = str(inputs[expression.removeprefix("inputs.")])
+                    else:
+                        self.assertTrue(expression.startswith("steps.scan-range.outputs."))
+                        env[key] = outputs[expression.removeprefix("steps.scan-range.outputs.")]
+                result = subprocess.run(["bash", "-e", "-o", "pipefail", "-c", step["run"]],
+                                        cwd=self.repo, env=env, capture_output=True, text=True)
+                if result.returncode:
+                    return result.returncode, log + result.stdout + result.stderr
+                log += result.stdout + result.stderr
+                outputs.update(line.split("=", 1) for line in output_file.read_text().splitlines())
+            return 0, log
+
+        def merge_change(branch, content=None):
+            self.git("checkout", "-qb", branch)
+            self.commit(branch, f"{branch}.txt" if content is not None else None, content)
+            self.git("checkout", "-q", "main")
+            self.git("merge", "-q", "--no-ff", branch, "-m", f"merge {branch}")
+
+        merge_change("clean", "clean\n")
+        status, output = run_composite()
+        self.assertEqual(status, 0, output)
+        token = "ghp_" + "R9aLq3XzV7mK2pT8wN4yB6cD1fH5jS0uE3gA"
+        merge_change("secret", f'token = "{token}"\n')
+        status, output = run_composite()
+        self.assertEqual(status, 1, output)
+        self.assertIn("leaks found", output)
+        self.assertNotIn(token, output)
+        merge_change("empty")
+        status, output = run_composite()
+        self.assertEqual(status, 1, output)
+        self.assertIn("has no scannable commits", output)
+        # HEAD is a merge, but not this pull request's merge commit.
+        status, output = run_composite(merge_sha=self.root)
+        self.assertEqual(status, 1, output)
+        self.assertIn("running a full scan", output)
+        self.assertIn("leaks found", output)
+
+    def resolve_merge_group(self, base, event_sha):
+        """Run the composite's own range step for a merge_group event."""
+        action_path = SCRIPT.parent.parent / ".github" / "actions" / "gitleaks"
+        step = yaml.safe_load((action_path / "action.yml").read_text())["runs"]["steps"][0]
+        values = {"${{ inputs.scan-mode }}": "auto", "${{ github.sha }}": event_sha}
+        event = Path(self.temp.name) / "event.json"
+        event.write_text(json.dumps({"merge_group": {"base_sha": base}}))
+        output = Path(self.temp.name) / "range-output"
+        output.write_text("")
+        env = self.env | {key: values[value] for key, value in step["env"].items()} | {
+            "GITHUB_ACTION_PATH": str(action_path),
+            "GITHUB_EVENT_NAME": "merge_group",
+            "GITHUB_EVENT_PATH": str(event),
+            "GITHUB_OUTPUT": str(output),
+        }
+        subprocess.run(["bash", "-e", "-o", "pipefail", "-c", step["run"]],
+                       cwd=self.repo, env=env, check=True, capture_output=True)
+        return dict(line.split("=", 1) for line in output.read_text().splitlines())
+
+    def test_merge_group_with_event_commit_checked_out_scans_diff(self):
+        self.assertEqual(self.resolve_merge_group(self.root, self.main),
+                         {"mode": "diff", "base": self.root, "head": self.main})
+
+    def test_merge_group_with_unrelated_ref_checked_out_scans_full(self):
+        self.git("checkout", "-qb", "unrelated", self.root)
+        self.commit("unrelated", "unrelated.txt")
+        self.assertEqual(self.resolve_merge_group(self.root, self.main),
+                         {"mode": "full", "base": "", "head": ""})
+
+    def test_shallow_checkout_fails_closed(self):
+        shallow = Path(self.temp.name) / "shallow"
+        subprocess.run(["git", "clone", "-q", "--depth", "1", f"file://{self.repo}", str(shallow)],
+                       env=self.env, check=True)
+        self.repo = shallow
+        self.assertIn("needs full history", self.scan(1))
+        head = self.git("rev-parse", "HEAD")
+        self.assertIn("needs full history", self.scan(1, MODE="diff", BASE=head, HEAD=head))
 
     def assert_change_counts(self, full, diff=None):
         self.git("add", "-A")
@@ -237,6 +355,151 @@ class GitleaksScanTests(unittest.TestCase):
         output = self.scan(23, PATH=path)
         self.assertIn("count unavailable", output)
         self.assertNotIn("scanner must not run", output)
+
+
+class ScanPathValidationTests(unittest.TestCase):
+    def test_rejects_packaged_rules_targets_but_accepts_caller_targets(self):
+        validator = SCRIPT.parent / "validate-scan-paths.sh"
+        with tempfile.TemporaryDirectory(prefix="scan-paths-") as directory:
+            workspace = Path(directory)
+            (workspace / ".sharperflow-security-gates").mkdir()
+            (workspace / "alias").symlink_to(workspace / ".sharperflow-security-gates")
+            for target, expected in [(".", 0), ("src", 0),
+                                     (".sharperflow-security-gates", 1),
+                                     (".sharperflow-security-gates/configs", 1),
+                                     ("alias/configs", 1)]:
+                with self.subTest(target=target):
+                    result = subprocess.run(["bash", str(validator), target], cwd=workspace,
+                                            capture_output=True, text=True)
+                    self.assertEqual(result.returncode, expected, result.stderr)
+
+
+class GateFailurePropagationTests(unittest.TestCase):
+    """Model GitHub's step status semantics against the shipped workflow YAML."""
+
+    def run_gate(self, path, failed, pre_job_failed=False):
+        workflow = yaml.safe_load(path.read_text())
+        jobs = workflow["jobs"]
+        self.assertEqual(list(jobs), ["scan"])
+        self.assertNotIn("continue-on-error", jobs["scan"])
+        self.assertNotIn("if", jobs["scan"])
+        steps = jobs["scan"]["steps"]
+        outcomes = {}
+        failed_job = pre_job_failed
+        for step in steps:
+            self.assertNotIn("continue-on-error", step)
+            condition = str(step.get("if", ""))
+            condition = condition.removeprefix("${{").removesuffix("}}").strip()
+            # GitHub implicitly applies success() to conditions without a status function.
+            eligible = not failed_job or bool(re.search(r"\b(?:always|cancelled|failure|success)\(", condition))
+            for part in condition.split(" && ") if condition else []:
+                part = part.strip()
+                if part == "!cancelled()":
+                    value = True
+                elif part == "inputs.run-trivy-fs":
+                    value = True
+                elif part == "inputs.sbom-format != ''":
+                    value = False
+                elif part == "steps.lockfile.outputs.exists == 'true'":
+                    value = outcomes.get("lockfile") == "success"
+                else:
+                    match = re.fullmatch(r"steps\.([a-z-]+)\.outcome == 'success'", part)
+                    self.assertIsNotNone(match, f"unsupported condition: {part}")
+                    value = outcomes.get(match.group(1)) == "success"
+                eligible = eligible and value
+            step_id = step.get("id")
+            outcome = "skipped" if not eligible else "failure" if step_id == failed else "success"
+            if step_id:
+                outcomes[step_id] = outcome
+            failed_job |= outcome == "failure"
+        return outcomes, failed_job
+
+    def test_scanner_failures_leave_later_scanners_running_and_fail_job(self):
+        root = SCRIPT.parent.parent
+        for language in ("javascript", "python"):
+            path = root / ".github" / "workflows" / f"{language}-security-gate.yml"
+            scanners = ["gitleaks-scan", "osv-scan", "trivy-scan", "semgrep-scan"]
+            if language == "python":
+                scanners.append("bandit-scan")
+            steps = yaml.safe_load(path.read_text())["jobs"]["scan"]["steps"]
+            self.assertEqual([s.get("id") for s in steps if s.get("id") in scanners], scanners)
+            for index, scanner in enumerate(scanners):
+                with self.subTest(language=language, scanner=scanner):
+                    outcomes, failed = self.run_gate(path, scanner)
+                    self.assertTrue(failed, outcomes)
+                    self.assertEqual(outcomes.get(scanner), "failure", outcomes)
+                    for later in scanners[index + 1:]:
+                        self.assertEqual(outcomes.get(later), "success", outcomes)
+
+    def test_every_scanner_runs_on_success_and_after_an_image_pull_failure(self):
+        root = SCRIPT.parent.parent / ".github" / "workflows"
+        javascript = root / "javascript-security-gate.yml"
+        # Only the JavaScript gate has a container action to pull before its steps.
+        for path, pull_failed in [(javascript, False), (javascript, True),
+                                  (root / "python-security-gate.yml", False)]:
+            with self.subTest(path=path.name, pull_failed=pull_failed):
+                outcomes, failed = self.run_gate(path, "none", pre_job_failed=pull_failed)
+                self.assertEqual(failed, pull_failed)
+                scanners = {key: value for key, value in outcomes.items() if key.endswith("-scan")}
+                self.assertEqual(len(scanners), 4 if path == javascript else 5)
+                self.assertEqual(set(scanners.values()), {"success"}, outcomes)
+
+    def test_setup_failures_fail_job_without_stopping_other_scanners(self):
+        root = SCRIPT.parent.parent / ".github" / "workflows"
+        cases = {
+            "javascript": {"scan-range": ["osv-scan", "trivy-scan", "semgrep-scan"],
+                           "trivy-setup": ["semgrep-scan"],
+                           "trivy-reserve": ["semgrep-scan"],
+                           "python": ["gitleaks-scan", "osv-scan", "trivy-scan"]},
+            "python": {"scan-range": ["osv-scan", "trivy-scan", "semgrep-scan", "bandit-scan"],
+                       "osv-install": ["trivy-scan", "semgrep-scan", "bandit-scan"],
+                       "trivy-reserve": ["semgrep-scan", "bandit-scan"],
+                       "semgrep-range": ["bandit-scan"],
+                       "python": ["gitleaks-scan", "osv-scan", "trivy-scan"]},
+        }
+        for language, failures in cases.items():
+            path = root / f"{language}-security-gate.yml"
+            for failure, scanners in failures.items():
+                with self.subTest(language=language, setup=failure):
+                    outcomes, failed = self.run_gate(path, failure)
+                    self.assertTrue(failed, outcomes)
+                    self.assertEqual(outcomes.get(failure), "failure", outcomes)
+                    for scanner in scanners:
+                        self.assertEqual(outcomes.get(scanner), "success", outcomes)
+
+    def test_trivy_scratch_files_are_isolated_from_later_scanners(self):
+        root = SCRIPT.parent.parent / ".github" / "workflows"
+        for language in ("javascript", "python"):
+            path = root / f"{language}-security-gate.yml"
+            steps = yaml.safe_load(path.read_text())["jobs"]["scan"]["steps"]
+            by_name = {step["name"]: step for step in steps}
+            scan = by_name["Run Trivy filesystem scanner"]["with"]
+            sbom = by_name["Generate SBOM"]["with"]
+            upload = by_name["Upload SBOM artifact"]["with"]
+            self.assertEqual(scan["skip-dirs"], ".sharperflow-security-gates")
+            self.assertEqual(sbom["skip-dirs"], ".sharperflow-security-gates")
+            self.assertEqual(scan["cache-dir"], "${{ runner.temp }}/trivy-cache")
+            self.assertEqual(sbom["cache-dir"], scan["cache-dir"])
+            self.assertTrue(sbom["output"].startswith("${{ runner.temp }}/"))
+            self.assertEqual(upload["path"], sbom["output"])
+            reserve = by_name["Reserve Trivy scratch paths"]["run"]
+            cleanup = by_name["Remove Trivy scratch files"]["run"]
+            with tempfile.TemporaryDirectory(prefix="trivy-paths-") as directory:
+                workspace = Path(directory)
+                for name in ("trivy_envs.txt", "trivyignores"):
+                    file = workspace / name
+                    file.write_text("caller data\n")
+                    result = subprocess.run(["bash", "-e", "-c", reserve], cwd=workspace)
+                    self.assertNotEqual(result.returncode, 0, name)
+                    self.assertEqual(file.read_text(), "caller data\n")
+                    file.unlink()
+                result = subprocess.run(["bash", "-e", "-c", reserve], cwd=workspace)
+                self.assertEqual(result.returncode, 0)
+                for name in ("trivy_envs.txt", "trivyignores"):
+                    (workspace / name).write_text("scanner output\n")
+                result = subprocess.run(["bash", "-e", "-c", cleanup], cwd=workspace)
+                self.assertEqual(result.returncode, 0)
+                self.assertEqual(list(workspace.iterdir()), [])
 
 
 if __name__ == "__main__":

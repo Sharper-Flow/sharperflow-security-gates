@@ -25,7 +25,10 @@ org branch-protection ruleset all live here.
 
 The security gate is **permanent and required** under the standard — not a pilot.
 Apps invoke it as a job inside their CI workflow and require only the single
-`Sharperflow CI Gate` summary check (see the standard).
+`Sharperflow CI Gate` summary check (see the standard). Each Python or
+JavaScript gate runs its scanners serially in one `Security scan` job to reduce
+per-job minute rounding. A scanner failure fails the job without preventing
+independent later scanners from running.
 
 The packaged FastAPI taint rules are intentionally narrow: Semgrep CE tracks these
 flows intraprocedurally, so the gate does **not** claim full cross-function or
@@ -93,6 +96,30 @@ jobs:
       image-ref: "ghcr.io/OWNER/IMAGE:${{ github.sha }}"
 ```
 
+### PR secret scan in an existing job
+
+The Gitleaks composite scans the caller checkout without another job. Use it
+when a PR-only secret scan is needed; it does not replace the required source
+gate. Check out with `fetch-depth: 0` first. Replace `<full-release-sha>` with
+the full SHA of a release that contains this action and its version comment:
+
+```yaml
+- uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
+  with:
+    fetch-depth: 0
+- if: github.event_name == 'pull_request'
+  uses: Sharper-Flow/sharperflow-security-gates/.github/actions/gitleaks@<full-release-sha> # vX.Y.Z
+```
+
+The action accepts `scan-mode` (default `auto`), `gitleaks-image` (default
+`zricethezav/gitleaks:v8.30.0`) and `gitleaks-config` (default empty). It uses
+the same fail-closed range and scan scripts as the source gates. An unresolved
+base, or a checkout other than the pull-request or merge-queue event's commit,
+falls back to full history.
+A shallow checkout or an empty or unscannable diff fails closed.
+See the [example](examples/gitleaks-pr-step.md) and
+[standard](docs/ci-standard.md#pr-only-secret-scanning-in-an-existing-job).
+
 ## Shared setup composites
 
 Setup is defined once and consumed cross-repo (never copy-pasted):
@@ -125,6 +152,7 @@ set explicit repo-owned groups and use `--frozen` for CI determinism.
 | Python + uv | `.github/actions/setup-python-uv` |
 | Bun + Node | `.github/actions/setup-bun-node` |
 | Trivy executable | `.github/actions/setup-trivy` |
+| Gitleaks scan | `.github/actions/gitleaks` |
 
 When `bun-version` is omitted, setup-bun reads the caller's `packageManager`
 field; an explicit pinned version takes precedence. Pinned Bun executables use

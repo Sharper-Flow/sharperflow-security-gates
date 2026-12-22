@@ -170,10 +170,12 @@ jobs:
           test -f .github/actions/setup-python-uv/action.yml
           test -f .github/actions/setup-bun-node/action.yml
           test -f .github/actions/setup-trivy/action.yml
+          test -f .github/actions/gitleaks/action.yml
           test -f rulesets/sharperflow-app-protection.json
           test -f scripts/apply-ruleset.sh
           test -f scripts/resolve-scan-range.sh
           test -f scripts/gitleaks-scan.sh
+          test -f scripts/validate-scan-paths.sh
           test -f scripts/test-gitleaks-scan.py
 
       - name: Validate ruleset JSON
@@ -221,7 +223,7 @@ jobs:
       - name: Run shellcheck
         run: |
           set -euo pipefail
-          shellcheck scripts/apply-ruleset.sh scripts/resolve-scan-range.sh scripts/gitleaks-scan.sh
+          shellcheck scripts/apply-ruleset.sh scripts/resolve-scan-range.sh scripts/gitleaks-scan.sh scripts/validate-scan-paths.sh
 
   scan-mode-scripts:
     name: Scan-mode resolver and Gitleaks diff behavior
@@ -229,6 +231,21 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10  # v6
+        with:
+          fetch-depth: 0
+
+      - name: Run Gitleaks composite on this checkout
+        uses: ./.github/actions/gitleaks
+        with:
+          scan-mode: full
+
+      - name: Set up Python for YAML workflow tests
+        uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6
+        with:
+          python-version: "3.13"
+
+      - name: Install YAML parser
+        run: python3 -m pip install PyYAML==6.0.3
 
       - name: Build synthetic pull-request repository
         run: |
@@ -370,11 +387,11 @@ jobs:
           set -euo pipefail
           workflow="${GITHUB_WORKSPACE}/.github/workflows/python-security-gate.yml"
           extract() {
-            yq -r ".jobs.dependencies.steps[] | select(.id == \"$1\") | .run" "${workflow}"
+            yq -r ".jobs.scan.steps[] | select(.id == \"$1\") | .run" "${workflow}"
           }
           run_step() (
             local id="$1" script="$2" step_env name value
-            step_env="$(yq -r ".jobs.dependencies.steps[] | select(.id == \"${id}\") | .env | to_entries | .[] | .key + \"=\" + .value" "${workflow}")"
+            step_env="$(yq -r ".jobs.scan.steps[] | select(.id == \"${id}\") | .env | to_entries | .[] | .key + \"=\" + .value" "${workflow}")"
             while IFS='=' read -r name value; do
               [[ -z "${name}" || "${value}" == *'$''{{'* ]] && continue
               export "${name}=${value}"
@@ -395,10 +412,10 @@ jobs:
           # The hosted runner must reach both executable steps only for an
           # existing caller lockfile, and pass that path through the environment.
           for id in osv-install osv-scan; do
-            condition="$(yq -r ".jobs.dependencies.steps[] | select(.id == \"${id}\") | .if" "${workflow}")"
-            test "${condition}" = "steps.lockfile.outputs.exists == 'true'"
+            condition="$(yq -r ".jobs.scan.steps[] | select(.id == \"${id}\") | .if" "${workflow}")"
+            [[ "${condition}" == *"steps.lockfile.outputs.exists == 'true'"* ]]
           done
-          lockfile_env="$(yq -r '.jobs.dependencies.steps[] | select(.id == "osv-scan") | .env.LOCKFILE_PATH' "${workflow}")"
+          lockfile_env="$(yq -r '.jobs.scan.steps[] | select(.id == "osv-scan") | .env.LOCKFILE_PATH' "${workflow}")"
           test "${lockfile_env}" = '$''{{ inputs.lockfile-path }}'
 
           root="$(mktemp -d "${RUNNER_TEMP}/osv-regression.XXXXXX")"
@@ -512,6 +529,41 @@ jobs:
       scan-paths: scripts/check-python-uv-guidance.py scripts/test-gitleaks-scan.py
       run-trivy-fs: false
 
+  javascript-gate-clean-fixture:
+    name: JavaScript gate regression on a clean fixture
+    permissions:
+      contents: read
+    uses: ./.github/workflows/javascript-security-gate.yml
+    with:
+      scan-mode: full
+      scan-paths: tests/fixtures/javascript-gate/index.js
+      lockfile-path: tests/fixtures/javascript-gate/bun.lock
+      run-trivy-fs: true
+
+  # A skipped scanner leaves the gate green, so read its step results.
+  javascript-gate-scanners-ran:
+    name: JavaScript gate ran every scanner
+    needs: javascript-gate-clean-fixture
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    permissions:
+      actions: read
+    steps:
+      - name: Assert every scanner step succeeded
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/jobs?per_page=100" > "${RUNNER_TEMP}/jobs.json"
+          for scanner in 'Run Gitleaks CLI' 'OSV Scanner' 'Run Trivy filesystem scanner' 'Semgrep security scan'; do
+            conclusion="$(jq -r --arg scanner "${scanner}" '
+              .jobs[]
+              | select(.name == "JavaScript gate regression on a clean fixture / Security scan")
+              | .steps[] | select(.name == $scanner) | .conclusion' "${RUNNER_TEMP}/jobs.json")"
+            echo "${scanner}: ${conclusion:-missing}"
+            test "${conclusion}" = success
+          done
+
   python-gate-scanner-enforcement:
     name: Python gate pipx home and scanner enforcement
     runs-on: ubuntu-latest
@@ -568,10 +620,11 @@ jobs:
           PY
 
       # configs/semgrep/python/fastapi-taint.py is the packaged taint rules' test
-      # file: inert code that is never executed and carries known findings. Each
-      # scanner runs once, as in the gate: pipx reuses a cached run environment
-      # only when it trusts the base interpreter, and the image keeps Python under
-      # a world-writable /opt.
+      # file: inert code that is never executed and carries known findings. pipx
+      # reuses a cached run environment only when it trusts the base interpreter,
+      # and the image keeps Python under a world-writable /opt. The next two steps
+      # therefore run each scanner once per pipx home, as in the gate; the
+      # isolation step gives every run its own home.
       - name: Assert Semgrep fails the inert finding at the gate's flags
         run: |
           set -euo pipefail
@@ -603,3 +656,65 @@ jobs:
           test "${status}" -eq 1
           jq -e '[.results[].test_id] | any(. == "B602")' "${RUNNER_TEMP}/bandit-findings.json"
           jq -r '.results[].test_id' "${RUNNER_TEMP}/bandit-findings.json"
+
+      - name: Exercise the gate's scanner isolation on a caller fixture
+        run: |
+          set -euo pipefail
+          workflow="${GITHUB_WORKSPACE}/.github/workflows/python-security-gate.yml"
+          semgrep_script="$(yq -r '.jobs.scan.steps[] | select(.id == "semgrep-scan") | .run' "${workflow}")"
+          bandit_script="$(yq -r '.jobs.scan.steps[] | select(.id == "bandit-scan") | .run' "${workflow}")"
+          test -n "${semgrep_script}" && test "${semgrep_script}" != null
+          test -n "${bandit_script}" && test "${bandit_script}" != null
+          fixture="$(mktemp -d "${RUNNER_TEMP}/scanner-isolation.XXXXXX")"
+          trap 'rm -rf "${fixture}"' EXIT
+          mkdir -p "${fixture}/.sharperflow-security-gates/configs/semgrep/python" \
+            "${fixture}/.sharperflow-security-gates/scripts"
+          cp configs/semgrep/python/fastapi-taint.* "${fixture}/.sharperflow-security-gates/configs/semgrep/python/"
+          cp scripts/validate-scan-paths.sh "${fixture}/.sharperflow-security-gates/scripts/"
+          printf '%s\n' 'print("clean caller")' > "${fixture}/app.py"
+          export SCAN_PATHS=. BANDIT_CONFIG='' SCAN_DIFF_BASE='' SEMGREP_EXCLUDES=''
+          export SEMGREP_CONFIGS=.sharperflow-security-gates/configs/semgrep/python/fastapi-taint.yml
+          export SEMGREP_ADDITIONAL_CONFIGS=''
+          cd "${fixture}"
+
+          run_gate() {
+            # usage: run_gate SCRIPT [ENV=VAL ...]; uses a fresh pipx home
+            local script="$1" home
+            shift
+            home="$(mktemp -d "${RUNNER_TEMP}/pipx-isolation.XXXXXX")"
+            env "$@" PIPX_HOME="${home}" bash -e -o pipefail -c "${script}"
+          }
+          expect_failure() {
+            # usage: expect_failure TEXT SCRIPT [ENV=VAL ...]
+            # pipx errors also exit 1, so the intended message must appear too.
+            local text="$1" log="${RUNNER_TEMP}/isolation-failure.log" status=0
+            shift
+            run_gate "$@" > "${log}" 2>&1 || status=$?
+            cat "${log}"
+            test "${status}" -eq 1
+            grep -Fq -- "${text}" "${log}"
+          }
+
+          # The packaged fixture has findings; neither scanner may report them.
+          run_gate "${semgrep_script}"
+          run_gate "${bandit_script}"
+          run_gate "${bandit_script}" SCAN_PATHS="${fixture}"
+
+          # The caller's own Bandit excludes and a packaged config still apply.
+          mkdir legacy
+          cp .sharperflow-security-gates/configs/semgrep/python/fastapi-taint.py legacy/
+          printf '[bandit]\nexclude: ./legacy\n' > .bandit
+          run_gate "${bandit_script}"
+          rm .bandit
+          printf 'exclude_dirs: [legacy]\n' > .sharperflow-security-gates/bandit.yml
+          run_gate "${bandit_script}" BANDIT_CONFIG=.sharperflow-security-gates/bandit.yml
+          rm -r legacy .sharperflow-security-gates/bandit.yml
+
+          # An explicit packaged target must not bypass Semgrep's --exclude.
+          expect_failure 'scan-paths must not target the packaged rules checkout' \
+            "${semgrep_script}" SCAN_PATHS=.sharperflow-security-gates
+
+          # The same fixture in the caller tree must still fail both scanners.
+          cp .sharperflow-security-gates/configs/semgrep/python/fastapi-taint.py app.py
+          expect_failure sharperflow-fastapi-tainted-process "${semgrep_script}"
+          expect_failure 'Issue: [B602' "${bandit_script}"

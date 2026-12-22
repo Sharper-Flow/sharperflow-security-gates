@@ -359,11 +359,25 @@ pilot. The "measure before making it required" phase is over.
   (e.g. a repo's own `.semgrep/*` rules, IaC `:latest` guardrails) are allowed as a
   thin **separate** local job under the summary.
 
-- **Frozen reusable job names.** The security gate's internal job names
-  (`Semgrep + Bandit`, `OSV dependency scan`, `Gitleaks secret scan`,
-  `Trivy filesystem scan`) are published API. Renaming them changes the
-  `caller / reusable-job` context strings. Apps require only the summary, but the
-  job names stay stable as a contract.
+- **One source-gate job.** Each Python or JavaScript gate runs one job,
+  `Security scan`, with Gitleaks, OSV, Trivy and Semgrep in that order;
+  Python also runs Bandit. A failed scanner or its setup fails the job, while
+  independent later scanners still run unless the workflow is cancelled.
+  Each Gitleaks or OSV scan step stops after 8 minutes, each Trivy, Semgrep or
+  Bandit scan step after 10, and the whole job after 20. Setup steps that use
+  the network stop after 2 to 5 minutes. Two hung scanners can still use up the
+  20-minute job limit; the job then fails and later scanners do not run.
+  Combining the scanners avoids GitHub's per-job minute rounding; successful
+  runs take the sum of scanner times rather than running them in parallel.
+  The former per-scanner job contexts are no longer emitted. Branch protection
+  MUST require only `Sharperflow CI Gate`, not those internal contexts.
+
+  The packaged rules checkout is excluded from the source scans; an explicit
+  `scan-paths` target inside that checkout fails instead of scanning the rules.
+  Trivy's cache and SBOM live in runner temporary storage. When Trivy is enabled,
+  existing caller files named `trivy_envs.txt` or `trivyignores` fail the job
+  rather than being overwritten by the Trivy action. The gate removes its own
+  Trivy scratch files before the later scans.
 
 - **Scanner responsibility partition.** Secret scanning is partitioned by gate
   type to avoid redundant work:
@@ -401,6 +415,31 @@ pilot. The "measure before making it required" phase is over.
   PR stops failing on findings that are already on `main`; a scheduled
   `scan-mode: full` scan keeps those findings visible.
 
+### PR-only secret scanning in an existing job
+
+The Gitleaks composite can add a PR secret scan to a job that already checks out
+the caller. It is not a replacement for the source gate required above. Replace
+`<full-release-sha>` with the full SHA of a release containing the action and
+use that release's version comment:
+
+```yaml
+- uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
+  with:
+    fetch-depth: 0
+- name: Scan pull-request secrets
+  if: github.event_name == 'pull_request'
+  uses: Sharper-Flow/sharperflow-security-gates/.github/actions/gitleaks@<full-release-sha> # vX.Y.Z
+```
+
+The checkout MUST use `fetch-depth: 0`; a shallow checkout fails. Inputs are
+`scan-mode` (`auto` by default), `gitleaks-image` (default
+`zricethezav/gitleaks:v8.30.0`) and
+`gitleaks-config` (empty by default, otherwise a caller-relative path).
+The action uses the same range resolver and fail-closed Gitleaks wrapper as the
+source gates. In `auto`, a `pull_request` or `merge_group` run whose base does
+not resolve, or whose checkout is not the event's commit (`github.sha`), falls
+back to a full-history scan; an empty or unscannable diff fails closed.
+
 ---
 
 ## 4. Shared building blocks
@@ -412,6 +451,7 @@ Setup is defined once in this repo and consumed cross-repo, never copy-pasted.
 | Python + uv | `.github/actions/setup-python-uv` | `python-version` (def `3.13`), `sync-args` (def `--all-groups` compatibility default), `sync-enabled` (def `true`), `cache-key-suffix` |
 | Bun + Node | `.github/actions/setup-bun-node` | `node-version` (def `24`), `bun-version`, `bun-no-cache` (def `false`), `install-mode` (`ci`\|`install`\|`none`) |
 | Trivy | `.github/actions/setup-trivy` | `cache` (def `true`) |
+| Gitleaks | `.github/actions/gitleaks` | `scan-mode`, `gitleaks-image`, `gitleaks-config` |
 
 With no `bun-version`, upstream setup-bun resolves the caller's `packageManager`
 field, falling back to its own default if absent. Explicit pinned versions take
