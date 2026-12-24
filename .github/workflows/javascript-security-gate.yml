@@ -3,6 +3,11 @@ name: JavaScript / TypeScript Security Gate
 on:
   workflow_call:
     inputs:
+      runner:
+        description: Runner label for the scan job.
+        required: false
+        type: string
+        default: "ubuntu-latest"
       scan-paths:
         description: Space-separated paths to scan with Semgrep.
         required: false
@@ -79,7 +84,7 @@ permissions:
 jobs:
   scan:
     name: Security scan
-    runs-on: ubuntu-latest
+    runs-on: ${{ inputs.runner || 'ubuntu-latest' }}
     timeout-minutes: 20
     steps:
       # The runner pulls the OSV image before this step. Without this condition,
