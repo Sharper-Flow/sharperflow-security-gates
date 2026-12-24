@@ -55,6 +55,9 @@ jobs:
       lockfile-path: "uv.lock"
 ```
 
+Both source gates accept an optional `runner` string for the scan job's runner
+label. Omitted or empty values use `ubuntu-latest`.
+
 **PR diff scanning:** both source gates accept `scan-mode` (`auto` by default).
 On `pull_request` and `merge_group` runs the gate scans only the PR diff, so
 PRs stop failing on findings already on the target branch. Push, schedule, and

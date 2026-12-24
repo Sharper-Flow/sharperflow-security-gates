@@ -347,7 +347,9 @@ pilot. The "measure before making it required" phase is over.
       lockfile-path: "uv.lock"
   ```
 
-  Use `javascript-security-gate.yml` for JS/TS apps.
+  Use `javascript-security-gate.yml` for JS/TS apps. Both source gates accept
+  an optional `runner` string for the scan job's runner label; omitted or empty
+  values use `ubuntu-latest`.
 
 - **It must be a job in the same workflow as the summary.** GitHub `needs:` is
   intra-workflow only — a separately-triggered `security-gates-pilot.yml` workflow
