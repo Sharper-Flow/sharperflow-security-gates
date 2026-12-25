@@ -213,6 +213,24 @@ jobs:
           set -euo pipefail
           python3 scripts/check-python-uv-guidance.py
 
+      - name: Check OSV scanner version parity
+        run: |
+          set -euo pipefail
+          python_gate=.github/workflows/python-security-gate.yml
+          js_gate=.github/workflows/javascript-security-gate.yml
+          install_env='.jobs.scan.steps[] | select(.id == "osv-install") | .env'
+          python_version="$(yq -r "${install_env}.OSV_VERSION" "${GITHUB_WORKSPACE}/${python_gate}")"
+          download_url="$(yq -r "${install_env}.OSV_DOWNLOAD_URL" "${GITHUB_WORKSPACE}/${python_gate}")"
+          js_version="$(yq -r '.jobs.scan.steps[] | select(.id == "osv-scan") | .uses | line_comment' "${GITHUB_WORKSPACE}/${js_gate}")"
+
+          if [[ ! "${python_version}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ || "${python_version}" != "${js_version}" ||
+                "${download_url}" != *"/download/${python_version}/"* ]]; then
+            echo "::error::OSV pins disagree: ${python_gate} OSV_VERSION=${python_version:-missing}, OSV_DOWNLOAD_URL=${download_url:-missing}; ${js_gate} action version=${js_version:-missing}."
+            echo "Bump both gates together: use the new osv-scanner release version and linux_amd64 download URL, and take the binary's SHA-256 from that release's published checksums."
+            exit 1
+          fi
+          echo "OSV scanner pins agree at ${python_version}."
+
   shellcheck:
     name: Shellcheck scripts
     runs-on: ubuntu-latest

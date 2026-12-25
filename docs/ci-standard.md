@@ -532,10 +532,10 @@ uses: Sharper-Flow/sharperflow-security-gates/.github/workflows/python-security-
 
 ### Release line & versioning (this repo)
 
-`sharperflow-security-gates` auto-releases on every merge to `main` (Auto Release
-workflow, conventional-commit driven): it computes the next semver, creates the
-tag + GitHub Release, regenerates the CHANGELOG, and rolls the floating major tag
-(`v0`).
+After Self Test passes on `main`, Auto Release computes the next semver from
+conventional commits, creates the tag, publishes a GitHub Release, and rolls
+the floating major tag (`v0`). The workflow leaves `CHANGELOG.md` unchanged.
+Read the notes on the [GitHub Releases page](https://github.com/Sharper-Flow/sharperflow-security-gates/releases).
 
 - **Base-version selection is the highest-semver tag that is an ancestor of
   `main`** — not the nearest-ancestor tag. Nearest-ancestor selection once let the
@@ -646,12 +646,19 @@ direct-dependency alerts may opt in locally after weighing that blast radius.
 ### OSV dependency-gate remediation
 
 The reusable Python and JavaScript security gates run OSV Scanner against the
-caller lockfile when `lockfile-path` exists. Missing lockfiles remain a warning and
-skip the OSV dependency scan; lockfiles with known high/critical vulnerabilities
-remain blocking unless the finding is fixed or intentionally ignored by caller
-policy. The Python gate verifies the official Linux binary against a pinned
-SHA-256 checksum before running it. If the download still fails after retries or
-the checksum does not match, the job fails before scanning.
+caller lockfile when `lockfile-path` exists. A missing lockfile produces a warning
+and skips the scan. Neither gate sets a severity threshold: any matching
+advisory fails the job, regardless of severity, unless the dependency is fixed
+or the caller's OSV policy ignores the advisory. The Python gate verifies the
+official Linux binary against a pinned SHA-256 checksum before running it. If
+the download still fails after retries or the checksum does not match, the job
+fails before scanning.
+
+When bumping OSV, update the JavaScript gate's action SHA and version comment
+and the Python gate's `OSV_VERSION`, `OSV_DOWNLOAD_URL`, and `OSV_SHA256` in
+the same change. Take the version and `linux_amd64` download URL from the
+[osv-scanner release](https://github.com/google/osv-scanner/releases) and the
+binary's SHA-256 from that release's published checksums.
 
 For findings, use the `OSV Scanner` step log for the advisory ID/URL, package,
 installed version, and fixed version when available. Local reproduction commands:

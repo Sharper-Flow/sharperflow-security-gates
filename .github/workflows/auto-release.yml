@@ -4,9 +4,8 @@ name: Auto Release
 #
 # Triggers after a successful Self Test run on main. Determines the next semver
 # version from commit messages (feat -> minor, fix -> patch, breaking -> major),
-# creates a tag, regenerates CHANGELOG.md, publishes a GitHub Release with the
-# release notes, and rolls the floating major-version tag (e.g. v0) so that
-# downstream callers pinning `@v0` automatically pick up the new release.
+# creates a tag, publishes the release notes in a GitHub Release, and rolls
+# the floating major-version tag (e.g. v0). It leaves CHANGELOG.md unchanged.
 #
 # Floating major-version tags are intentional. Consumers pin `@v0` for
 # "latest non-breaking" or pin a specific `@v0.1.0` for full immutability.
