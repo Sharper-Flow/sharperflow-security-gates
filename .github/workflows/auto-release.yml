@@ -3,12 +3,13 @@ name: Auto Release
 # Conventional-commit-driven auto-release for sharperflow-security-gates.
 #
 # Triggers after a successful Self Test run on main. Determines the next semver
-# version from commit messages (feat -> minor, fix -> patch, breaking -> major),
-# creates a tag, publishes the release notes in a GitHub Release, and rolls
-# the floating major-version tag (e.g. v0). It leaves CHANGELOG.md unchanged.
+# version from commit messages (feat -> minor, breaking -> major, fix and every
+# other conventional type -> patch), creates a tag, publishes the release notes
+# in a GitHub Release, and rolls the floating major-version tag (e.g. v0). It
+# leaves CHANGELOG.md unchanged.
 #
-# Floating major-version tags are intentional. Consumers pin `@v0` for
-# "latest non-breaking" or pin a specific `@v0.1.0` for full immutability.
+# The floating major-version tag is intentional: it marks the latest release of
+# that major version. Consumers pin a full commit SHA plus a `# vX.Y.Z` comment.
 
 on:
   workflow_run:
